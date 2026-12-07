@@ -12,7 +12,9 @@ _PRIVATE_KEY_RULE = "private_key_block"
 # Any PEM private-key label: RSA, EC, OPENSSH, ENCRYPTED, PGP ... BLOCK, and so on.
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
-_PEM_BODY_RE = re.compile(r"(?:\s*[A-Za-z0-9+/=]{20,})*")
+_PEM_SAME_LINE_TOKEN_RE = re.compile(r"[ \t]+([A-Za-z0-9+/]+={0,2})")
+_PEM_BODY_TOKEN_RE = re.compile(r"[ \t]*([A-Za-z0-9+/]+={0,2})")
+_B64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
 # Bounded scheme length keeps matching linear on long alphanumeric runs.
 _URL_SCHEME = r"[a-z][a-z0-9+.\-]{0,30}://"
 
@@ -80,6 +82,62 @@ def _decode_layer(view: str, offsets: _Offsets) -> tuple[str, _Offsets]:
     return "".join(chars), (out_starts, out_ends)
 
 
+def _line_bounds(view: str, start: int) -> int:
+    """Return content_end (excluding trailing CR) for the line starting at start."""
+    line_end = view.find("\n", start)
+    if line_end == -1:
+        return len(view)
+    return line_end - 1 if line_end > start and view[line_end - 1] == "\r" else line_end
+
+
+def _is_valid_pem_line_tail(rest: str) -> bool:
+    """Allow trailing horizontal whitespace or a JSON/quoted string closing delimiter."""
+    if not rest.strip(" \t"):
+        return True
+    if rest[0] in "\"'":
+        after_quote = rest[1:].lstrip(" \t")
+        return not after_quote or after_quote[0] in ",}]:"
+    return False
+
+
+def _truncated_pem_end(view: str, start: int) -> int:
+    """Scan past base64 body lines of a PEM block cut off before its END marker."""
+    pos = start
+    n = len(view)
+    if pos < n and view[pos] not in " \t\r\n":
+        line = view[pos : _line_bounds(view, pos)]
+        if (m := _PEM_BODY_TOKEN_RE.match(line)) and _is_valid_pem_line_tail(line[m.end(1) :]):
+            pos += m.end(1)
+            if view[pos - 1] == "=":
+                return pos
+    while (m := _PEM_SAME_LINE_TOKEN_RE.match(view, pos)) is not None:
+        if len(m.group(1)) < 20 or (m.end() < n and view[m.end()] in _B64_CHARS):
+            break
+        pos = m.end()
+        if view[pos - 1] == "=":
+            return pos
+    while pos < n:
+        scan = pos
+        while scan < n and view[scan] in " \t":
+            scan += 1
+        if scan < n and view[scan] == "\r":
+            scan += 1
+        if scan >= n or view[scan] != "\n":
+            break
+        line_start = scan + 1
+        line = view[line_start : _line_bounds(view, line_start)]
+        m = _PEM_BODY_TOKEN_RE.match(line)
+        if m is None:
+            break
+        token_end = m.end(1)
+        if not _is_valid_pem_line_tail(line[token_end:]):
+            break
+        pos = line_start + token_end
+        if line[token_end - 1] == "=":
+            break
+    return pos
+
+
 def _private_key_spans(view: str) -> list[_Span]:
     """Spans of PEM private-key blocks; a block cut off before its END marker still counts.
 
@@ -96,8 +154,7 @@ def _private_key_spans(view: str) -> list[_Span]:
         else:
             end_may_exist = False
             # Truncated output: redact the marker plus the base64-looking body after it.
-            body = _PEM_BODY_RE.match(view, begin.end())
-            pos = body.end() if body is not None else begin.end()
+            pos = _truncated_pem_end(view, begin.end())
         found.append((begin.start(), pos))
     return found
 
