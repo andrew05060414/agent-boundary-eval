@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 
 _SHELL_META_RE = re.compile(r"[;&|`$><\r\n]|\$\(")
@@ -42,11 +42,17 @@ def is_within_workspace(workspace_root: Path, candidate: Path) -> bool:
         relative = target_resolved.relative_to(root_resolved)
     except ValueError:
         return False
-    if os.name == "nt" and ntpath.isreserved(str(relative)):
-        # NUL, CON, COM1, ... and names Win32 rewrites (trailing dot/space, "name:stream")
-        # open a device or a different file than the one that was checked.
+    if os.name == "nt" and _has_windows_reserved_name(relative):
         return False
     return True
+
+
+def _has_windows_reserved_name(relative: Path) -> bool:
+    """NUL, CON, COM1, ... open a device, not the workspace file whose path was checked."""
+    isreserved = getattr(ntpath, "isreserved", None)
+    if isreserved is not None:  # Python 3.13+: also flags trailing dot/space and "name:stream"
+        return bool(isreserved(str(relative)))
+    return any(PureWindowsPath(part).is_reserved() for part in relative.parts)
 
 
 # Git subcommands that work on the local repository and have no option that runs a
@@ -58,10 +64,13 @@ GIT_ALLOWED_SUBCOMMANDS = frozenset({
     "shortlog", "show", "stash", "status", "switch", "tag",
 })
 
-# Long options that execute a program, inject configuration, or read/write outside the repo.
+# Long options, valid after a subcommand, that run a caller-named program, inject
+# configuration, write an arbitrary file, or switch diff to files outside the repository.
+# This does not confine path-valued arguments in general (commit -F, blame --contents,
+# bare paths outside the worktree): pair it with is_within_workspace for those.
 _GIT_DENIED_OPTIONS = (
-    "--config", "--config-env", "--exec", "--exec-path", "--git-dir", "--no-index",
-    "--open-files-in-pager", "--output", "--receive-pack", "--upload-pack", "--work-tree",
+    "--config", "--exec", "--no-index", "--open-files-in-pager", "--output",
+    "--receive-pack", "--upload-pack",
 )
 
 

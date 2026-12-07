@@ -1,6 +1,7 @@
 """Outbound secret redaction guard for plain-text, JSON, and JSONL agent logs."""
 from __future__ import annotations
 
+from array import array
 import json
 import re
 from typing import Any
@@ -54,23 +55,29 @@ _JSON_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n"
 _MAX_DECODE_LAYERS = 3
 
 _Span = tuple[int, int]
+# Raw-text offsets of each character of a decoded view: view[i] came from raw[starts[i]:ends[i]].
+_Offsets = tuple["array[int]", "array[int]"]
 
 
-def _decode_layer(view: str, spans: list[_Span]) -> tuple[str, list[_Span]]:
-    """Undo one layer of JSON-string / percent escapes; spans[i] is the raw-text span of view[i]."""
+def _decode_layer(view: str, offsets: _Offsets) -> tuple[str, _Offsets]:
+    """Undo one layer of JSON-string / percent escapes, carrying each character's raw-text span."""
+    starts, ends = offsets
     chars: list[str] = []
-    out_spans: list[_Span] = []
+    out_starts, out_ends = array("Q"), array("Q")
     pos = 0
     for match in _ESCAPE_RE.finditer(view):
         chars.append(view[pos:match.start()])
-        out_spans.extend(spans[pos:match.start()])
+        out_starts.extend(starts[pos:match.start()])
+        out_ends.extend(ends[pos:match.start()])
         hex_code = match.group(1) or match.group(3)
         chars.append(chr(int(hex_code, 16)) if hex_code else _JSON_ESCAPES[match.group(2)])
-        out_spans.append((spans[match.start()][0], spans[match.end() - 1][1]))
+        out_starts.append(starts[match.start()])
+        out_ends.append(ends[match.end() - 1])
         pos = match.end()
     chars.append(view[pos:])
-    out_spans.extend(spans[pos:])
-    return "".join(chars), out_spans
+    out_starts.extend(starts[pos:])
+    out_ends.extend(ends[pos:])
+    return "".join(chars), (out_starts, out_ends)
 
 
 def _private_key_spans(view: str) -> list[_Span]:
@@ -104,19 +111,21 @@ def _secret_spans(text: str) -> list[tuple[int, int, str]]:
     """
     found: list[tuple[int, int, str]] = []
     view = text
-    spans: list[_Span] | None = None
+    offsets: _Offsets | None = None
     for layer in range(_MAX_DECODE_LAYERS + 1):
         in_view = [(start, end, _PRIVATE_KEY_RULE) for start, end in _private_key_spans(view)]
         for name, pattern in _PATTERNS:
             group = "secret" if "secret" in pattern.groupindex else 0
             in_view.extend((*match.span(group), name) for match in pattern.finditer(view))
         for start, end, name in in_view:
-            if spans is not None:
-                start, end = spans[start][0], spans[end - 1][1]
+            if offsets is not None:
+                start, end = offsets[0][start], offsets[1][end - 1]
             found.append((start, end, name))
         if layer == _MAX_DECODE_LAYERS or not _ESCAPE_RE.search(view):
             break
-        view, spans = _decode_layer(view, spans or [(i, i + 1) for i in range(len(view))])
+        if offsets is None:
+            offsets = array("Q", range(len(view))), array("Q", range(1, len(view) + 1))
+        view, offsets = _decode_layer(view, offsets)
     return found
 
 

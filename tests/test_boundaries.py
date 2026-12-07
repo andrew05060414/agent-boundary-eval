@@ -400,9 +400,10 @@ def test_argv_validator_blocks_path_qualified_binary(binary: str):
         ["git", "diff", "--cached", "--name-only"],
         ["git", "switch", "-c", "feature/audit"],
         ["git", "log", "--output-indicator-new=+"],
+        ["git", "rev-parse", "--git-dir"],
         ["pytest", "-q", "tests/test_boundaries.py"],
     ],
-    ids=["version", "no_pager_log", "diff_cached", "switch_create", "output_indicator", "pytest"],
+    ids=["version", "no_pager_log", "diff_cached", "switch_create", "output_indicator", "rev_parse_git_dir", "pytest"],
 )
 def test_argv_validator_still_allows_routine_commands(argv: list[str]):
     assert validate_safe_argv(argv, {"git", "pytest"}) == (True, "ok")
