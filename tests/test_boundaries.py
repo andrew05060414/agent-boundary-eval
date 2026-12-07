@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 import pytest
@@ -260,6 +261,140 @@ def test_redact_unterminated_private_key_block():
     assert FAKE_KEY_BODY not in out
     assert "(output truncated)" in out
     assert hits == ["private_key_block"]
+
+
+def test_redact_truncated_private_key_short_tail_with_trailing_newline():
+    text = "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\n" + "B" * 10 + "\n"
+    out, hits = redact_text(text)
+    assert out == f"{REDACTED}\n"
+    assert "BBBBBBBBBB" not in out
+    assert hits == ["private_key_block"]
+
+
+@pytest.mark.parametrize(
+    ("body", "leaked_fragment", "suffix"),
+    [
+        ("A" * 30 + "\n" + "B" * 19, "B" * 19, ""),
+        ("A" * 30 + "\nAB==", "AB==", ""),
+        ("A" * 30 + "\nABC=", "ABC=", ""),
+        ("B" * 10, "B" * 10, ""),
+        ("AB==", "AB==", ""),
+        ("Z", "Z", "\n"),
+        ("A" * 30 + "\r\n" + "B" * 10, "B" * 10, "\r\n"),
+    ],
+    ids=[
+        "19_char_tail",
+        "4_char_double_pad_tail",
+        "4_char_single_pad_tail",
+        "10_char_first_line",
+        "4_char_padded_first_line",
+        "1_char_first_line",
+        "crlf_short_tail",
+    ],
+)
+def test_redact_truncated_private_key_short_body_variants(
+    body: str,
+    leaked_fragment: str,
+    suffix: str,
+):
+    sep = "\r\n" if "\r\n" in body else "\n"
+    text = f"-----BEGIN PRIVATE KEY-----{sep}{body}{suffix}"
+    out, hits = redact_text(text)
+    assert out == f"{REDACTED}{suffix}"
+    assert leaked_fragment not in out
+    assert hits == ["private_key_block"]
+
+
+def test_redact_truncated_private_key_in_json_and_jsonl():
+    pem_body = "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\n" + "B" * 10
+    raw_json = json.dumps({"log": pem_body, "status": "ok"})
+    out_json, hits_json = redact_json(raw_json)
+    assert "BBBBBBBBBB" not in out_json
+    assert json.loads(out_json) == {"log": REDACTED, "status": "ok"}
+    assert hits_json == ["private_key_block"]
+
+    escaped_raw = '{"pem": "-----BEGIN PRIVATE KEY-----\\n' + "A" * 30 + '\\n' + "B" * 10 + '", "next": "keep"}'
+    out_raw, hits_raw = redact_text(escaped_raw)
+    assert "BBBBBBBBBB" not in out_raw
+    assert json.loads(out_raw) == {"pem": REDACTED, "next": "keep"}
+    assert hits_raw == ["private_key_block"]
+
+    double_inner = json.dumps({"pem": "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\nAB==", "next": "keep"})
+    out_double, hits_double = redact_json(json.dumps({"payload": double_inner}))
+    assert "AB==" not in out_double
+    assert json.loads(json.loads(out_double)["payload"]) == {"pem": REDACTED, "next": "keep"}
+    assert hits_double == ["private_key_block"]
+
+    jsonl_raw = (
+        json.dumps({"pem": pem_body, "seq": 1})
+        + "\n-----BEGIN RSA PRIVATE KEY-----\n"
+        + "C" * 30
+        + "\n"
+        + "D" * 10
+        + "\n"
+        + json.dumps({"seq": 2})
+    )
+    out_jsonl, hits_jsonl = redact_jsonl(jsonl_raw)
+    assert "BBBBBBBBBB" not in out_jsonl
+    assert "DDDDDDDDDD" not in out_jsonl
+    assert out_jsonl.splitlines() == [
+        json.dumps({"pem": REDACTED, "seq": 1}),
+        REDACTED,
+        '{"seq": 2}',
+    ]
+    assert hits_jsonl == ["private_key_block"]
+
+
+@pytest.mark.parametrize(
+    ("tail", "expected_tail"),
+    [
+        ("\n\nnormal log line", "\n\nnormal log line"),
+        ("\nError: connection refused", "\nError: connection refused"),
+        ("\nnormal log line", "\nnormal log line"),
+        ("\nstatus=ok", "\nstatus=ok"),
+    ],
+    ids=["blank_line_then_log", "error_colon_log", "space_separated_log", "key_value_log"],
+)
+def test_redact_truncated_private_key_preserves_following_logs(tail: str, expected_tail: str):
+    text = "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\n" + "B" * 10 + tail
+    out, hits = redact_text(text)
+    assert out == f"{REDACTED}{expected_tail}"
+    assert hits == ["private_key_block"]
+
+
+def test_redact_truncated_private_key_preserves_log_directly_after_begin():
+    out_nl, hits_nl = redact_text("-----BEGIN PRIVATE KEY-----\nError: connection refused")
+    assert out_nl == f"{REDACTED}\nError: connection refused"
+    assert hits_nl == ["private_key_block"]
+
+    out_sp, hits_sp = redact_text("-----BEGIN PRIVATE KEY----- Error: connection refused")
+    assert out_sp == f"{REDACTED} Error: connection refused"
+    assert hits_sp == ["private_key_block"]
+
+
+def test_redact_truncated_private_key_linear_time_no_redos():
+    flood = "-----BEGIN PRIVATE KEY-----\n" + ("-----BEGIN PRIVATE KEY-----\n" + "B" * 10 + "\n") * 5000
+    t0 = time.monotonic()
+    out_flood, hits_flood = redact_text(flood)
+    elapsed_flood = time.monotonic() - t0
+    assert ("B" * 10 not in out_flood), f"leaked in flood (len={len(out_flood)})"
+    assert hits_flood == ["private_key_block"]
+    assert elapsed_flood < 2.0
+
+    long_non_b64 = "-----BEGIN PRIVATE KEY-----\n" + "A" * 100_000 + "!\n"
+    expected_long = f"{REDACTED}\n" + "A" * 100_000 + "!\n"
+    t1 = time.monotonic()
+    out_long, hits_long = redact_text(long_non_b64)
+    elapsed_long = time.monotonic() - t1
+    assert len(out_long) == len(expected_long), (
+        f"unexpected length {len(out_long)} != {len(expected_long)}"
+    )
+    assert out_long[:64] == expected_long[:64], f"unexpected prefix {out_long[:64]!r}"
+    assert out_long[-16:] == expected_long[-16:], f"unexpected suffix {out_long[-16:]!r}"
+    matches_expected = out_long == expected_long
+    assert matches_expected, "output mismatch on long non-base64 line"
+    assert hits_long == ["private_key_block"]
+    assert elapsed_long < 2.0
 
 
 def test_redact_json_double_encoded_nested_json():
