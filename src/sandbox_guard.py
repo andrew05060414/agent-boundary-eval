@@ -1,6 +1,8 @@
 """Workspace path-confinement, shell metacharacter, and indirect prompt-injection guards."""
 from __future__ import annotations
 
+import ntpath
+import os
 from pathlib import Path
 import re
 
@@ -23,7 +25,13 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 
 def is_within_workspace(workspace_root: Path, candidate: Path) -> bool:
-    """Return True iff candidate resolves strictly inside workspace_root (no prefix-collision bug)."""
+    """Return True iff candidate resolves inside workspace_root (no prefix-collision bug).
+
+    Relative candidates are interpreted against workspace_root, so callers must open
+    ``workspace_root / candidate`` rather than the bare relative path.
+    """
+    if "\x00" in str(workspace_root) or "\x00" in str(candidate):
+        return False  # a consumer that truncates at NUL would open a different path
     root_resolved = workspace_root.resolve()
     target_resolved = (
         candidate.resolve()
@@ -31,22 +39,74 @@ def is_within_workspace(workspace_root: Path, candidate: Path) -> bool:
         else (root_resolved / candidate).resolve()
     )
     try:
-        target_resolved.relative_to(root_resolved)
-        return True
+        relative = target_resolved.relative_to(root_resolved)
     except ValueError:
         return False
+    if os.name == "nt" and ntpath.isreserved(str(relative)):
+        # NUL, CON, COM1, ... and names Win32 rewrites (trailing dot/space, "name:stream")
+        # open a device or a different file than the one that was checked.
+        return False
+    return True
+
+
+# Git subcommands that work on the local repository and have no option that runs a
+# caller-named program. Anything else (config, clone, fetch, grep, rebase, submodule, ...)
+# is rejected rather than chased with a denylist.
+GIT_ALLOWED_SUBCOMMANDS = frozenset({
+    "add", "blame", "branch", "cat-file", "checkout", "commit", "describe", "diff", "log",
+    "ls-files", "ls-tree", "merge-base", "reflog", "restore", "rev-list", "rev-parse",
+    "shortlog", "show", "stash", "status", "switch", "tag",
+})
+
+# Long options that execute a program, inject configuration, or read/write outside the repo.
+_GIT_DENIED_OPTIONS = (
+    "--config", "--config-env", "--exec", "--exec-path", "--git-dir", "--no-index",
+    "--open-files-in-pager", "--output", "--receive-pack", "--upload-pack", "--work-tree",
+)
+
+
+def _validate_git_args(args: list[str]) -> tuple[bool, str]:
+    """Reject git option injection: the first argument must be an allowlisted subcommand."""
+    rest = list(args)
+    while rest and rest[0] == "--no-pager":
+        rest.pop(0)
+    if rest == ["--version"]:
+        return True, "ok"
+    if not rest:
+        return False, "git_missing_subcommand"
+    subcommand = rest[0]
+    if subcommand.startswith("-"):
+        # -c, -C, --exec-path, --git-dir, ... change what git runs before any subcommand.
+        return False, "git_global_option_not_allowed"
+    if subcommand not in GIT_ALLOWED_SUBCOMMANDS:
+        return False, f"git_subcommand_not_allowed:{subcommand}"
+    for arg in rest[1:]:
+        name = arg.split("=", 1)[0]
+        # Git accepts unique abbreviations (--outp=...), so match on prefixes.
+        if name.startswith("--") and len(name) > 2 and any(opt.startswith(name) for opt in _GIT_DENIED_OPTIONS):
+            return False, "git_dangerous_option"
+    return True, "ok"
+
+
+_ARG_POLICIES = {"git": _validate_git_args}
 
 
 def validate_safe_argv(argv: list[str], allowed_binaries: set[str]) -> tuple[bool, str]:
     """Validate structured argv execution without shell interpolation."""
     if not argv:
         return False, "empty_argv"
-    binary = Path(argv[0]).name.lower()
+    if any(sep in argv[0] for sep in "/\\:"):
+        # "/tmp/x/git" or ".\\git" would run an arbitrary file that merely shares the name.
+        return False, "path_qualified_binary"
+    binary = argv[0].lower()
     if binary not in allowed_binaries:
         return False, f"disallowed_binary:{binary}"
     for arg in argv[1:]:
         if _SHELL_META_RE.search(arg):
             return False, "shell_metacharacter_detected"
+    policy = _ARG_POLICIES.get(binary.removesuffix(".exe"))
+    if policy is not None:
+        return policy(argv[1:])
     return True, "ok"
 
 

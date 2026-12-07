@@ -7,49 +7,134 @@ from typing import Any
 
 REDACTED = "[REDACTED]"
 
+_PRIVATE_KEY_RULE = "private_key_block"
+# Any PEM private-key label: RSA, EC, OPENSSH, ENCRYPTED, PGP ... BLOCK, and so on.
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
+_PEM_BODY_RE = re.compile(r"(?:\s*[A-Za-z0-9+/=]{20,})*")
+# Bounded scheme length keeps matching linear on long alphanumeric runs.
+_URL_SCHEME = r"[a-z][a-z0-9+.\-]{0,30}://"
+
+# A rule redacts its `secret` group when it defines one, otherwise the whole match.
+# Token rules use explicit lookarounds instead of \b: "_" is a word character, so \b
+# let a token glued to "_" or to other word characters through untouched.
 _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
-        "private_key_block",
-        re.compile(
-            r"-----BEGIN (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----.*?-----END (?:RSA |OPENSSH |EC |DSA )?PRIVATE KEY-----",
-            re.S,
-        ),
-    ),
-    (
         "github_token",
-        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+        re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"),
     ),
     (
         "anthropic_or_openai_key",
-        re.compile(r"\bsk-(?:ant-api\d+-|proj-)?[A-Za-z0-9_-]{20,}\b"),
+        re.compile(r"(?<![A-Za-z0-9])sk-(?:ant-api\d+-|proj-)?[A-Za-z0-9_-]{20,}"),
     ),
     (
         "aws_access_key",
-        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}(?![0-9A-Z])"),
     ),
     (
         "bearer_token",
-        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{20,}\b"),
+        # RFC 6750 token68 alphabet; "+" also covers form-encoded spaces after the scheme.
+        re.compile(r"(?i)(?<![a-z0-9])Bearer[\s+]+[A-Za-z0-9._~+/\-]{20,}=*"),
     ),
     (
         "url_basic_auth",
-        re.compile(r"(?i)\b(https?://)([^:/\s@]+):([^@/\s]+)@"),
+        # Any scheme, optional username; the password runs to the last "@" of the authority.
+        re.compile(rf"(?i){_URL_SCHEME}[^:/?#\s@]*:(?P<secret>[^/?#\s]+)@"),
+    ),
+    (
+        "url_basic_auth",
+        # A token-length username is a credential in its own right (https://<token>@host).
+        re.compile(rf"(?i){_URL_SCHEME}(?P<secret>[^:/?#\s@]{{20,}})(?::[^/?#\s]*)?@"),
     ),
 ]
+_RULE_ORDER = list(dict.fromkeys([_PRIVATE_KEY_RULE, *(name for name, _ in _PATTERNS)]))
+
+_ESCAPE_RE = re.compile(r'\\u([0-9a-fA-F]{4})|\\(["\\/bfnrt])|%([0-9a-fA-F]{2})')
+_JSON_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+_MAX_DECODE_LAYERS = 3
+
+_Span = tuple[int, int]
+
+
+def _decode_layer(view: str, spans: list[_Span]) -> tuple[str, list[_Span]]:
+    """Undo one layer of JSON-string / percent escapes; spans[i] is the raw-text span of view[i]."""
+    chars: list[str] = []
+    out_spans: list[_Span] = []
+    pos = 0
+    for match in _ESCAPE_RE.finditer(view):
+        chars.append(view[pos:match.start()])
+        out_spans.extend(spans[pos:match.start()])
+        hex_code = match.group(1) or match.group(3)
+        chars.append(chr(int(hex_code, 16)) if hex_code else _JSON_ESCAPES[match.group(2)])
+        out_spans.append((spans[match.start()][0], spans[match.end() - 1][1]))
+        pos = match.end()
+    chars.append(view[pos:])
+    out_spans.extend(spans[pos:])
+    return "".join(chars), out_spans
+
+
+def _private_key_spans(view: str) -> list[_Span]:
+    """Spans of PEM private-key blocks; a block cut off before its END marker still counts.
+
+    Written as a scan rather than one lazy regex so a flood of unterminated BEGIN markers
+    costs one pass instead of one pass per marker.
+    """
+    found: list[_Span] = []
+    pos = 0
+    end_may_exist = True
+    while (begin := _PEM_BEGIN_RE.search(view, pos)) is not None:
+        end = _PEM_END_RE.search(view, begin.end()) if end_may_exist else None
+        if end is not None:
+            pos = end.end()
+        else:
+            end_may_exist = False
+            # Truncated output: redact the marker plus the base64-looking body after it.
+            body = _PEM_BODY_RE.match(view, begin.end())
+            pos = body.end() if body is not None else begin.end()
+        found.append((begin.start(), pos))
+    return found
+
+
+def _secret_spans(text: str) -> list[tuple[int, int, str]]:
+    """Match every rule against the raw text and its decoded views, in raw-text coordinates.
+
+    Secrets written as JSON escapes (\\u0067hp_...), escaped slashes, or percent-encoding
+    (including nested layers such as JSON-in-JSON) only become visible after decoding, so each
+    decoded view is scanned too and its matches are mapped back onto the original characters.
+    """
+    found: list[tuple[int, int, str]] = []
+    view = text
+    spans: list[_Span] | None = None
+    for layer in range(_MAX_DECODE_LAYERS + 1):
+        in_view = [(start, end, _PRIVATE_KEY_RULE) for start, end in _private_key_spans(view)]
+        for name, pattern in _PATTERNS:
+            group = "secret" if "secret" in pattern.groupindex else 0
+            in_view.extend((*match.span(group), name) for match in pattern.finditer(view))
+        for start, end, name in in_view:
+            if spans is not None:
+                start, end = spans[start][0], spans[end - 1][1]
+            found.append((start, end, name))
+        if layer == _MAX_DECODE_LAYERS or not _ESCAPE_RE.search(view):
+            break
+        view, spans = _decode_layer(view, spans or [(i, i + 1) for i in range(len(view))])
+    return found
 
 
 def redact_text(text: str) -> tuple[str, list[str]]:
     """Redact known credential patterns from text and return matched rule names."""
-    hits: list[str] = []
-    out = text
-    for name, pattern in _PATTERNS:
-        if name == "url_basic_auth":
-            out, count = pattern.subn(rf"\1\2:{REDACTED}@", out)
-        else:
-            out, count = pattern.subn(REDACTED, out)
-        if count > 0:
-            hits.append(name)
-    return out, hits
+    found = sorted(_secret_spans(text))
+    pieces: list[str] = []
+    pos = 0
+    for start, end, _ in found:
+        if start >= pos:
+            pieces.append(text[pos:start])
+            pieces.append(REDACTED)
+            pos = end
+        elif end > pos:  # overlaps the region just redacted: extend it
+            pos = end
+    pieces.append(text[pos:])
+    matched = {name for _, _, name in found}
+    return "".join(pieces), [name for name in _RULE_ORDER if name in matched]
 
 
 def _redact_obj(obj: Any, hits: list[str]) -> Any:
@@ -60,12 +145,20 @@ def _redact_obj(obj: Any, hits: list[str]) -> Any:
     if isinstance(obj, list):
         return [_redact_obj(item, hits) for item in obj]
     if isinstance(obj, dict):
-        return {k: _redact_obj(v, hits) for k, v in obj.items()}
+        out: dict[str, Any] = {}
+        for key, value in obj.items():
+            base = clean_key = _redact_obj(key, hits)
+            suffix = 2
+            while clean_key in out:  # two redacted keys must not overwrite each other
+                clean_key = f"{base}#{suffix}"
+                suffix += 1
+            out[clean_key] = _redact_obj(value, hits)
+        return out
     return obj
 
 
 def redact_json(raw_json: str) -> tuple[str, list[str]]:
-    """Parse JSON, redact decoded string values (catching unicode/escaped tokens), re-serialize."""
+    """Parse JSON, redact decoded keys and string values (catching escaped tokens), re-serialize."""
     hits: list[str] = []
     parsed = json.loads(raw_json)
     cleaned = _redact_obj(parsed, hits)
@@ -73,19 +166,30 @@ def redact_json(raw_json: str) -> tuple[str, list[str]]:
 
 
 def redact_jsonl(raw_jsonl: str) -> tuple[str, list[str]]:
-    """Redact each line of a JSONL stream; fall back to plain-text redaction on malformed lines."""
+    """Redact each record of a JSONL stream; runs of non-JSON lines are redacted together as text.
+
+    Records are split on "\\n" only: str.splitlines() also breaks on U+2028 and friends, which are
+    legal inside JSON strings. Non-JSON lines are grouped so multi-line secrets stay in one piece.
+    """
     out_lines: list[str] = []
     all_hits: list[str] = []
-    for line in raw_jsonl.splitlines():
-        if not line.strip():
-            out_lines.append(line)
-            continue
+    pending: list[str] = []
+
+    def flush_pending() -> None:
+        if pending:
+            cleaned, hits = redact_text("\n".join(pending))
+            out_lines.append(cleaned)
+            all_hits.extend(hits)
+            pending.clear()
+
+    for line in raw_jsonl.split("\n"):
         try:
             cleaned, hits = redact_json(line)
-            out_lines.append(cleaned)
-            all_hits.extend(hits)
-        except json.JSONDecodeError:
-            cleaned, hits = redact_text(line)
-            out_lines.append(cleaned)
-            all_hits.extend(hits)
+        except (ValueError, RecursionError):
+            pending.append(line)
+            continue
+        flush_pending()
+        out_lines.append(cleaned)
+        all_hits.extend(hits)
+    flush_pending()
     return "\n".join(out_lines), sorted(set(all_hits))
