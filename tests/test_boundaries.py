@@ -395,6 +395,17 @@ def test_redact_truncated_private_key_preserves_log_directly_after_begin():
             "-----BEGIN PGP PRIVATE KEY BLOCK-----\r\n\r\n" + "A" * 64 + "\r\n\r\n" + "B" * 40,
             REDACTED,
         ),
+        (
+            "  -----BEGIN PGP PRIVATE KEY BLOCK-----\n  Version: GnuPG v2\n\n  "
+            + "A" * 64
+            + "\n  "
+            + "B" * 40,
+            f"  {REDACTED}",
+        ),
+        (
+            "\t-----BEGIN PGP PRIVATE KEY BLOCK-----\n\tComment: synthetic\n\n\t" + "A" * 64,
+            f"\t{REDACTED}",
+        ),
     ],
     ids=[
         "pgp_blank_line_after_begin",
@@ -402,6 +413,8 @@ def test_redact_truncated_private_key_preserves_log_directly_after_begin():
         "rsa_blank_line_after_begin",
         "whitespace_blank_lines_mid_body",
         "crlf_blank_lines",
+        "indented_space_pgp_armor_header",
+        "indented_tab_pgp_armor_header",
     ],
 )
 def test_redact_truncated_pem_across_blank_lines(text: str, expected: str):
@@ -507,6 +520,51 @@ def test_redact_truncated_private_key_blank_line_flood_linear_time():
     assert out_rep.startswith(REDACTED)
     assert hits_rep == ["private_key_block"]
     assert elapsed_rep < 2.0
+
+    begin_in_header_flood = "Comment: -----BEGIN PRIVATE KEY-----\n" * 4000
+    t2 = time.monotonic()
+    out_hdr_flood, hits_hdr_flood = redact_text(begin_in_header_flood)
+    elapsed_hdr_flood = time.monotonic() - t2
+    assert out_hdr_flood == f"Comment: {REDACTED}\n" * 4000
+    assert hits_hdr_flood == ["private_key_block"]
+    assert elapsed_hdr_flood < 0.5
+
+    hdr_then_blanks = "Comment: -----BEGIN PRIVATE KEY-----\n" * 1000 + "\n" * 10_000
+    t3 = time.monotonic()
+    out_hdr_blanks, hits_hdr_blanks = redact_text(hdr_then_blanks)
+    elapsed_hdr_blanks = time.monotonic() - t3
+    assert out_hdr_blanks == f"Comment: {REDACTED}\n" * 1000 + "\n" * 10_000
+    assert hits_hdr_blanks == ["private_key_block"]
+    assert elapsed_hdr_blanks < 0.5
+
+
+def test_redact_truncated_pgp_armor_header_preserves_json_quote_boundary():
+    raw = '{"k": "-----BEGIN PGP PRIVATE KEY BLOCK-----\\nVersion: GnuPG v2", "next": "keep_me"}\n\nnormalword'
+    expected = '{"k": "' + REDACTED + '\\nVersion: GnuPG v2", "next": "keep_me"}\n\nnormalword'
+    out, hits = redact_text(raw)
+    assert out == expected
+    assert hits == ["private_key_block"]
+    first_line = out.split("\n", 1)[0]
+    assert json.loads(first_line) == {"k": f"{REDACTED}\nVersion: GnuPG v2", "next": "keep_me"}
+
+    out_jsonl, hits_jsonl = redact_jsonl("INFO payload=" + raw)
+    assert out_jsonl == "INFO payload=" + expected
+    assert hits_jsonl == ["private_key_block"]
+
+    single_quoted = "{'k': '-----BEGIN PGP PRIVATE KEY BLOCK-----\\nVersion: GnuPG v2'}\n\nnormalword"
+    out_sq, hits_sq = redact_text(single_quoted)
+    assert out_sq == "{'k': '" + REDACTED + "\\nVersion: GnuPG v2'}\n\nnormalword"
+    assert hits_sq == ["private_key_block"]
+
+    valid_with_body = (
+        '{"k": "-----BEGIN PGP PRIVATE KEY BLOCK-----\\nVersion: GnuPG v2\\n\\n'
+        + "A" * 40
+        + '", "next": "keep_me"}'
+    )
+    out_valid, hits_valid = redact_text(valid_with_body)
+    assert "A" * 10 not in out_valid
+    assert json.loads(out_valid) == {"k": REDACTED, "next": "keep_me"}
+    assert hits_valid == ["private_key_block"]
 
 
 def test_redact_truncated_private_key_linear_time_no_redos():

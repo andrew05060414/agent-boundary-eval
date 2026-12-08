@@ -15,7 +15,7 @@ _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_SAME_LINE_TOKEN_RE = re.compile(r"[ \t]+([A-Za-z0-9+/]+={0,2})")
 _PEM_BODY_TOKEN_RE = re.compile(r"[ \t]*([A-Za-z0-9+/]+={0,2})")
 _PEM_ARMOR_HEADER_RE = re.compile(
-    r"(?:Version|Comment|MessageID|Hash|Charset|Proc-Type|DEK-Info):[ \t]*.*"
+    r"(?:Version|Comment|MessageID|Hash|Charset|Proc-Type|DEK-Info):[^\"'\r\n]*"
 )
 _B64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
 # Bounded scheme length keeps matching linear on long alphanumeric runs.
@@ -115,6 +115,16 @@ def _next_line_start(view: str, content_end: int) -> int | None:
     return None
 
 
+def _is_armor_header_line(line: str) -> bool:
+    """Match an optional PGP/PEM header line without crossing quotes or BEGIN/END markers."""
+    stripped = line.lstrip(" \t")
+    return (
+        _PEM_ARMOR_HEADER_RE.fullmatch(stripped) is not None
+        and _PEM_BEGIN_RE.search(stripped) is None
+        and _PEM_END_RE.search(stripped) is None
+    )
+
+
 def _lookahead_pem_body_line(
     view: str, probe: int, allow_armor_header: bool
 ) -> tuple[int, bool] | None:
@@ -133,7 +143,7 @@ def _lookahead_pem_body_line(
                 return None
             probe = nxt
             continue
-        if allow_armor_header and not saw_blank_after_header and _PEM_ARMOR_HEADER_RE.match(line):
+        if allow_armor_header and not saw_blank_after_header and _is_armor_header_line(line):
             saw_armor_header = True
             nxt = _next_line_start(view, content_end)
             if nxt is None:
