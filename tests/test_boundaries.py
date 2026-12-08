@@ -372,6 +372,71 @@ def test_redact_truncated_private_key_preserves_log_directly_after_begin():
     assert hits_sp == ["private_key_block"]
 
 
+@pytest.mark.parametrize(
+    ("text", "leaked_fragment", "expected"),
+    [
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\n" + "B" * 10 + "...",
+            "B" * 10,
+            f"{REDACTED}...",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\n" + "C" * 30 + "...",
+            "C" * 30,
+            f"{REDACTED}...",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\n" + "D" * 30 + " (output truncated)",
+            "D" * 30,
+            f"{REDACTED} (output truncated)",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "B" * 10 + " (output truncated)\nnormal log line",
+            "B" * 10,
+            f"{REDACTED} (output truncated)\nnormal log line",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "C" * 30 + "...\nnormal log line",
+            "C" * 30,
+            f"{REDACTED}...\nnormal log line",
+        ),
+    ],
+    ids=[
+        "short_tail_ellipsis",
+        "long_tail_ellipsis",
+        "long_tail_truncation_note",
+        "short_first_line_truncation_note_preserves_next_line",
+        "long_first_line_ellipsis_preserves_next_line",
+    ],
+)
+def test_redact_truncated_private_key_with_same_line_truncation_suffix(
+    text: str,
+    leaked_fragment: str,
+    expected: str,
+):
+    out, hits = redact_text(text)
+    assert leaked_fragment not in out
+    assert out == expected
+    assert hits == ["private_key_block"]
+
+
+def test_redact_truncated_private_key_rejects_long_assignment_and_false_ellipsis():
+    text_assign = "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\nsomeLongConfigKeyName=secret_value"
+    out_assign, hits_assign = redact_text(text_assign)
+    assert out_assign == f"{REDACTED}\nsomeLongConfigKeyName=secret_value"
+    assert hits_assign == ["private_key_block"]
+
+    text_assign_quoted = "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + '\nsomeLongConfigKeyName="secret"'
+    out_quoted, hits_quoted = redact_text(text_assign_quoted)
+    assert out_quoted == f'{REDACTED}\nsomeLongConfigKeyName="secret"'
+    assert hits_quoted == ["private_key_block"]
+
+    text_ext = "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\nnotes.txt"
+    out_ext, hits_ext = redact_text(text_ext)
+    assert out_ext == f"{REDACTED}\nnotes.txt"
+    assert hits_ext == ["private_key_block"]
+
+
 def test_redact_truncated_private_key_linear_time_no_redos():
     flood = "-----BEGIN PRIVATE KEY-----\n" + ("-----BEGIN PRIVATE KEY-----\n" + "B" * 10 + "\n") * 5000
     t0 = time.monotonic()
