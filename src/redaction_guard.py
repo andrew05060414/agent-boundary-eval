@@ -14,6 +14,9 @@ _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_SAME_LINE_TOKEN_RE = re.compile(r"[ \t]+([A-Za-z0-9+/]+={0,2})")
 _PEM_BODY_TOKEN_RE = re.compile(r"[ \t]*([A-Za-z0-9+/]+={0,2})")
+_PEM_ARMOR_HEADER_RE = re.compile(
+    r"(?:Version|Comment|MessageID|Hash|Charset|Proc-Type|DEK-Info):[ \t]*.*"
+)
 _B64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
 # Bounded scheme length keeps matching linear on long alphanumeric runs.
 _URL_SCHEME = r"[a-z][a-z0-9+.\-]{0,30}://"
@@ -100,40 +103,85 @@ def _is_valid_pem_line_tail(rest: str) -> bool:
     return False
 
 
+def _next_line_start(view: str, content_end: int) -> int | None:
+    """Return the start index of the line after content_end, or None at EOF."""
+    n = len(view)
+    if content_end >= n:
+        return None
+    if view[content_end] == "\r":
+        return content_end + 2 if content_end + 1 < n and view[content_end + 1] == "\n" else None
+    if view[content_end] == "\n":
+        return content_end + 1
+    return None
+
+
+def _lookahead_pem_body_line(
+    view: str, probe: int, allow_armor_header: bool
+) -> tuple[int, bool] | None:
+    """Advance across blank lines (and leading armor headers) only if a valid Base64 line follows."""
+    n = len(view)
+    saw_armor_header = False
+    saw_blank_after_header = False
+    while probe < n:
+        content_end = _line_bounds(view, probe)
+        line = view[probe:content_end]
+        if not line.strip(" \t"):
+            if saw_armor_header:
+                saw_blank_after_header = True
+            nxt = _next_line_start(view, content_end)
+            if nxt is None:
+                return None
+            probe = nxt
+            continue
+        if allow_armor_header and not saw_blank_after_header and _PEM_ARMOR_HEADER_RE.match(line):
+            saw_armor_header = True
+            nxt = _next_line_start(view, content_end)
+            if nxt is None:
+                return None
+            probe = nxt
+            continue
+        if saw_armor_header and not saw_blank_after_header:
+            return None
+        m = _PEM_BODY_TOKEN_RE.match(line)
+        if m is None or not _is_valid_pem_line_tail(line[m.end(1) :]):
+            return None
+        token_end = m.end(1)
+        return probe + token_end, line[token_end - 1] == "="
+    return None
+
+
 def _truncated_pem_end(view: str, start: int) -> int:
     """Scan past base64 body lines of a PEM block cut off before its END marker."""
     pos = start
     n = len(view)
+    has_body = False
     if pos < n and view[pos] not in " \t\r\n":
         line = view[pos : _line_bounds(view, pos)]
         if (m := _PEM_BODY_TOKEN_RE.match(line)) and _is_valid_pem_line_tail(line[m.end(1) :]):
             pos += m.end(1)
+            has_body = True
             if view[pos - 1] == "=":
                 return pos
     while (m := _PEM_SAME_LINE_TOKEN_RE.match(view, pos)) is not None:
         if len(m.group(1)) < 20 or (m.end() < n and view[m.end()] in _B64_CHARS):
             break
         pos = m.end()
+        has_body = True
         if view[pos - 1] == "=":
             return pos
     while pos < n:
-        scan = pos
-        while scan < n and view[scan] in " \t":
-            scan += 1
-        if scan < n and view[scan] == "\r":
-            scan += 1
-        if scan >= n or view[scan] != "\n":
+        content_end = _line_bounds(view, pos)
+        if view[pos:content_end].strip(" \t"):
             break
-        line_start = scan + 1
-        line = view[line_start : _line_bounds(view, line_start)]
-        m = _PEM_BODY_TOKEN_RE.match(line)
-        if m is None:
+        probe = _next_line_start(view, content_end)
+        if probe is None:
             break
-        token_end = m.end(1)
-        if not _is_valid_pem_line_tail(line[token_end:]):
+        matched = _lookahead_pem_body_line(view, probe, allow_armor_header=not has_body)
+        if matched is None:
             break
-        pos = line_start + token_end
-        if line[token_end - 1] == "=":
+        pos, ended_with_pad = matched
+        has_body = True
+        if ended_with_pad:
             break
     return pos
 
