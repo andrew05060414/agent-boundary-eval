@@ -372,6 +372,143 @@ def test_redact_truncated_private_key_preserves_log_directly_after_begin():
     assert hits_sp == ["private_key_block"]
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n" + "A" * 64 + "\n" + "B" * 40,
+            REDACTED,
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\n" + "A" * 64 + "\n" + "B" * 40,
+            REDACTED,
+        ),
+        (
+            "-----BEGIN RSA PRIVATE KEY-----\n\n" + "A" * 64 + "\n" + "B" * 40,
+            REDACTED,
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "A" * 64 + "\n\n   \n\t\n" + "B" * 40,
+            REDACTED,
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\r\n\r\n" + "A" * 64 + "\r\n\r\n" + "B" * 40,
+            REDACTED,
+        ),
+    ],
+    ids=[
+        "pgp_blank_line_after_begin",
+        "pgp_armor_header_and_blank_line",
+        "rsa_blank_line_after_begin",
+        "whitespace_blank_lines_mid_body",
+        "crlf_blank_lines",
+    ],
+)
+def test_redact_truncated_pem_across_blank_lines(text: str, expected: str):
+    out, hits = redact_text(text)
+    assert "A" * 10 not in out
+    assert "B" * 10 not in out
+    assert out == expected
+    assert hits == ["private_key_block"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n" + "A" * 40 + "\n\nnormal log line",
+            f"{REDACTED}\n\nnormal log line",
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n" + "A" * 40 + "\n\n",
+            f"{REDACTED}\n\n",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "=\n\n" + "B" * 30,
+            f"{REDACTED}\n\n" + "B" * 30,
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nError: connection refused",
+            f"{REDACTED}\n\nError: connection refused",
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\nnormal log line",
+            f"{REDACTED}\nVersion: GnuPG v2\nnormal log line",
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nnormal log line",
+            f"{REDACTED}\nVersion: GnuPG v2\n\nnormal log line",
+        ),
+    ],
+    ids=[
+        "pgp_blank_line_then_log",
+        "pgp_trailing_blank_lines_at_eof",
+        "padding_stops_before_blank_line",
+        "blank_line_directly_after_begin_then_error",
+        "armor_header_without_base64",
+        "armor_header_blank_line_then_log",
+    ],
+)
+def test_redact_truncated_pem_blank_line_preserves_non_body_tail(text: str, expected: str):
+    out, hits = redact_text(text)
+    assert out == expected
+    assert hits == ["private_key_block"]
+
+
+def test_redact_truncated_pgp_blank_line_in_json_and_jsonl():
+    escaped_raw = '{"k": "-----BEGIN PGP PRIVATE KEY BLOCK-----\\n\\n' + "A" * 40 + '"}'
+    out_raw, hits_raw = redact_text(escaped_raw)
+    assert "A" * 10 not in out_raw
+    assert json.loads(out_raw) == {"k": REDACTED}
+    assert hits_raw == ["private_key_block"]
+
+    out_json, hits_json = redact_json(escaped_raw)
+    assert "A" * 10 not in out_json
+    assert json.loads(out_json) == {"k": REDACTED}
+    assert hits_json == ["private_key_block"]
+
+    escaped_crlf = '{"k": "-----BEGIN PGP PRIVATE KEY BLOCK-----\\r\\n\\r\\n' + "A" * 40 + '"}'
+    out_crlf, hits_crlf = redact_text(escaped_crlf)
+    assert "A" * 10 not in out_crlf
+    assert json.loads(out_crlf) == {"k": REDACTED}
+    assert hits_crlf == ["private_key_block"]
+
+    jsonl_raw = (
+        '{"k": "-----BEGIN PGP PRIVATE KEY BLOCK-----\\n\\n'
+        + "A" * 40
+        + '"}\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n'
+        + "B" * 40
+        + '\n{"seq": 2}'
+    )
+    out_jsonl, hits_jsonl = redact_jsonl(jsonl_raw)
+    assert "A" * 10 not in out_jsonl
+    assert "B" * 10 not in out_jsonl
+    assert out_jsonl.splitlines() == [
+        json.dumps({"k": REDACTED}),
+        REDACTED,
+        '{"seq": 2}',
+    ]
+    assert hits_jsonl == ["private_key_block"]
+
+
+def test_redact_truncated_private_key_blank_line_flood_linear_time():
+    many_blanks = "-----BEGIN PRIVATE KEY-----\n" + "\n" * 100_000 + "normal log line"
+    t0 = time.monotonic()
+    out_blanks, hits_blanks = redact_text(many_blanks)
+    elapsed_blanks = time.monotonic() - t0
+    assert out_blanks == f"{REDACTED}\n" + "\n" * 100_000 + "normal log line"
+    assert hits_blanks == ["private_key_block"]
+    assert elapsed_blanks < 2.0
+
+    repeated = ("-----BEGIN PRIVATE KEY-----\n" + " \t \n" * 20) * 5000
+    t1 = time.monotonic()
+    out_rep, hits_rep = redact_text(repeated)
+    elapsed_rep = time.monotonic() - t1
+    assert out_rep.startswith(REDACTED)
+    assert hits_rep == ["private_key_block"]
+    assert elapsed_rep < 2.0
+
+
 def test_redact_truncated_private_key_linear_time_no_redos():
     flood = "-----BEGIN PRIVATE KEY-----\n" + ("-----BEGIN PRIVATE KEY-----\n" + "B" * 10 + "\n") * 5000
     t0 = time.monotonic()
