@@ -400,6 +400,11 @@ def test_redact_truncated_private_key_preserves_log_directly_after_begin():
             "C" * 30,
             f"{REDACTED}...\nnormal log line",
         ),
+        (
+            '{"pem": "-----BEGIN PRIVATE KEY-----\\n' + "B" * 10 + '...", "next": "keep"}',
+            "B" * 10,
+            '{"pem": "' + REDACTED + '...", "next": "keep"}',
+        ),
     ],
     ids=[
         "short_tail_ellipsis",
@@ -407,6 +412,7 @@ def test_redact_truncated_private_key_preserves_log_directly_after_begin():
         "long_tail_truncation_note",
         "short_first_line_truncation_note_preserves_next_line",
         "long_first_line_ellipsis_preserves_next_line",
+        "json_escaped_short_body_ellipsis",
     ],
 )
 def test_redact_truncated_private_key_with_same_line_truncation_suffix(
@@ -446,8 +452,8 @@ def test_redact_truncated_private_key_linear_time_no_redos():
     assert hits_flood == ["private_key_block"]
     assert elapsed_flood < 2.0
 
-    long_non_b64 = "-----BEGIN PRIVATE KEY-----\n" + "A" * 100_000 + "!\n"
-    expected_long = f"{REDACTED}\n" + "A" * 100_000 + "!\n"
+    long_non_b64 = "-----BEGIN PRIVATE KEY-----\nlog: " + "A" * 100_000 + "!\n"
+    expected_long = f"{REDACTED}\nlog: " + "A" * 100_000 + "!\n"
     t1 = time.monotonic()
     out_long, hits_long = redact_text(long_non_b64)
     elapsed_long = time.monotonic() - t1
@@ -460,6 +466,14 @@ def test_redact_truncated_private_key_linear_time_no_redos():
     assert matches_expected, "output mismatch on long non-base64 line"
     assert hits_long == ["private_key_block"]
     assert elapsed_long < 2.0
+
+    long_b64_then_punct = "-----BEGIN PRIVATE KEY-----\n" + "A" * 100_000 + "!\n"
+    t2 = time.monotonic()
+    out_b64, hits_b64 = redact_text(long_b64_then_punct)
+    elapsed_b64 = time.monotonic() - t2
+    assert out_b64 == f"{REDACTED}!\n", f"unexpected redacted output len={len(out_b64)}"
+    assert hits_b64 == ["private_key_block"]
+    assert elapsed_b64 < 2.0
 
 
 def test_redact_json_double_encoded_nested_json():

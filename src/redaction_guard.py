@@ -14,6 +14,11 @@ _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_SAME_LINE_TOKEN_RE = re.compile(r"[ \t]+([A-Za-z0-9+/]+={0,2})")
 _PEM_BODY_TOKEN_RE = re.compile(r"[ \t]*([A-Za-z0-9+/]+={0,2})")
+_TRUNCATION_NOTE_RE = re.compile(
+    r"(?:\([^)\r\n]*truncat[^)\r\n]*\)|\[[^\]\r\n]*truncat[^\]\r\n]*\]|<[^>\r\n]*truncat[^>\r\n]*>)",
+    re.IGNORECASE,
+)
+_ANY_BRACKET_NOTE_RE = re.compile(r"(?:\([^)\r\n]*\)|\[[^\]\r\n]*\]|<[^>\r\n]*>)")
 _B64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
 # Bounded scheme length keeps matching linear on long alphanumeric runs.
 _URL_SCHEME = r"[a-z][a-z0-9+.\-]{0,30}://"
@@ -90,14 +95,57 @@ def _line_bounds(view: str, start: int) -> int:
     return line_end - 1 if line_end > start and view[line_end - 1] == "\r" else line_end
 
 
-def _is_valid_pem_line_tail(rest: str) -> bool:
+def _is_quote_or_end(s: str) -> bool:
     """Allow trailing horizontal whitespace or a JSON/quoted string closing delimiter."""
-    if not rest.strip(" \t"):
+    s = s.lstrip(" \t")
+    if not s:
         return True
-    if rest[0] in "\"'":
-        after_quote = rest[1:].lstrip(" \t")
+    if s[0] in "\"'":
+        after_quote = s[1:].lstrip(" \t")
         return not after_quote or after_quote[0] in ",}]:"
     return False
+
+
+def _is_valid_short_pem_tail(rest: str) -> bool:
+    """Allow short (<20 char) base64 tokens only before EOL, closing quotes, or truncation markers."""
+    trimmed = rest.lstrip(" \t")
+    if not trimmed:
+        return True
+    for ellipsis in ("...", "…"):
+        if trimmed.startswith(ellipsis):
+            after = trimmed[len(ellipsis) :].lstrip(" \t")
+            if m := _ANY_BRACKET_NOTE_RE.match(after):
+                after = after[m.end() :]
+            return _is_quote_or_end(after)
+    if m := _TRUNCATION_NOTE_RE.match(trimmed):
+        return _is_quote_or_end(trimmed[m.end() :])
+    return _is_quote_or_end(trimmed)
+
+
+def _accept_pem_token(token: str, rest: str) -> bool:
+    """Decide whether a candidate base64 token belongs to a truncated PEM body."""
+    # Reject '=' in the middle of an assignment/identifier (e.g., key=value).
+    if rest and rest[0] in _B64_CHARS:
+        return False
+    if token.endswith("="):
+        return _is_valid_short_pem_tail(rest)
+    # >=20-char base64 fragments must be redacted even if followed by truncation prose on the same line.
+    return len(token) >= 20 or _is_valid_short_pem_tail(rest)
+
+
+def _consume_same_line_long_tokens(view: str, pos: int, line_end: int) -> int:
+    """Consume space-separated >=20-char base64 tokens on the current line."""
+    while pos < line_end:
+        m = _PEM_SAME_LINE_TOKEN_RE.match(view, pos)
+        if m is None or m.end() > line_end:
+            break
+        token = m.group(1)
+        if len(token) < 20 or not _accept_pem_token(token, view[m.end() : line_end]):
+            break
+        pos = m.end()
+        if token.endswith("="):
+            break
+    return pos
 
 
 def _truncated_pem_end(view: str, start: int) -> int:
@@ -105,16 +153,15 @@ def _truncated_pem_end(view: str, start: int) -> int:
     pos = start
     n = len(view)
     if pos < n and view[pos] not in " \t\r\n":
-        line = view[pos : _line_bounds(view, pos)]
-        if (m := _PEM_BODY_TOKEN_RE.match(line)) and _is_valid_pem_line_tail(line[m.end(1) :]):
+        content_end = _line_bounds(view, pos)
+        line = view[pos:content_end]
+        if (m := _PEM_BODY_TOKEN_RE.match(line)) and _accept_pem_token(m.group(1), line[m.end(1) :]):
             pos += m.end(1)
-            if view[pos - 1] == "=":
-                return pos
-    while (m := _PEM_SAME_LINE_TOKEN_RE.match(view, pos)) is not None:
-        if len(m.group(1)) < 20 or (m.end() < n and view[m.end()] in _B64_CHARS):
-            break
-        pos = m.end()
-        if view[pos - 1] == "=":
+    if pos == start or view[pos - 1] != "=":
+        pos = _consume_same_line_long_tokens(view, pos, _line_bounds(view, pos))
+    if pos > start:
+        content_end = _line_bounds(view, pos)
+        if view[pos:content_end].strip(" \t") or view[pos - 1] == "=":
             return pos
     while pos < n:
         scan = pos
@@ -125,15 +172,18 @@ def _truncated_pem_end(view: str, start: int) -> int:
         if scan >= n or view[scan] != "\n":
             break
         line_start = scan + 1
-        line = view[line_start : _line_bounds(view, line_start)]
+        content_end = _line_bounds(view, line_start)
+        line = view[line_start:content_end]
         m = _PEM_BODY_TOKEN_RE.match(line)
         if m is None:
             break
+        token = m.group(1)
         token_end = m.end(1)
-        if not _is_valid_pem_line_tail(line[token_end:]):
+        if not _accept_pem_token(token, line[token_end:]):
             break
         pos = line_start + token_end
-        if line[token_end - 1] == "=":
+        pos = _consume_same_line_long_tokens(view, pos, content_end)
+        if view[pos:content_end].strip(" \t") or view[pos - 1] == "=":
             break
     return pos
 
