@@ -405,6 +405,11 @@ def test_redact_truncated_private_key_preserves_log_directly_after_begin():
             "B" * 10,
             '{"pem": "' + REDACTED + '...", "next": "keep"}',
         ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\n" + "A" * 28 + "== (log cut)\nOK",
+            "A" * 28 + "==",
+            f"{REDACTED} (log cut)\nOK",
+        ),
     ],
     ids=[
         "short_tail_ellipsis",
@@ -413,6 +418,7 @@ def test_redact_truncated_private_key_preserves_log_directly_after_begin():
         "short_first_line_truncation_note_preserves_next_line",
         "long_first_line_ellipsis_preserves_next_line",
         "json_escaped_short_body_ellipsis",
+        "pgp_armor_header_blank_line_padded_suffix",
     ],
 )
 def test_redact_truncated_private_key_with_same_line_truncation_suffix(
@@ -422,6 +428,59 @@ def test_redact_truncated_private_key_with_same_line_truncation_suffix(
 ):
     out, hits = redact_text(text)
     assert leaked_fragment not in out
+    assert out == expected
+    assert hits == ["private_key_block"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n" + "A" * 64 + "\n" + "B" * 40,
+            REDACTED,
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\n" + "A" * 64 + "\n" + "B" * 40,
+            REDACTED,
+        ),
+        (
+            "-----BEGIN RSA PRIVATE KEY-----\n\n" + "A" * 64 + "\n" + "B" * 40,
+            REDACTED,
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "A" * 64 + "\n\n   \n\t\n" + "B" * 40,
+            REDACTED,
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\r\n\r\n" + "A" * 64 + "\r\n\r\n" + "B" * 40,
+            REDACTED,
+        ),
+        (
+            "  -----BEGIN PGP PRIVATE KEY BLOCK-----\n  Version: GnuPG v2\n\n  "
+            + "A" * 64
+            + "\n  "
+            + "B" * 40,
+            f"  {REDACTED}",
+        ),
+        (
+            "\t-----BEGIN PGP PRIVATE KEY BLOCK-----\n\tComment: synthetic\n\n\t" + "A" * 64,
+            f"\t{REDACTED}",
+        ),
+    ],
+    ids=[
+        "pgp_blank_line_after_begin",
+        "pgp_armor_header_and_blank_line",
+        "rsa_blank_line_after_begin",
+        "whitespace_blank_lines_mid_body",
+        "crlf_blank_lines",
+        "indented_space_pgp_armor_header",
+        "indented_tab_pgp_armor_header",
+    ],
+)
+def test_redact_truncated_pem_across_blank_lines(text: str, expected: str):
+    out, hits = redact_text(text)
+    assert "A" * 10 not in out
+    assert "B" * 10 not in out
     assert out == expected
     assert hits == ["private_key_block"]
 
@@ -488,12 +547,27 @@ def test_redact_truncated_private_key_padded_long_second_token_ignores_suffix(su
         ("A" * 28 + "==" + "BBBB", ""),
         ("A" * 29 + "===", ""),
         ("A" * 28 + "==" + "BBBB" + "!", "!"),
+        ("A" * 28 + "==" + "BBBB\nOK\nError: keep", "\nOK\nError: keep"),
+        ("A" * 30 + " " + "A" * 28 + "==" + "BBBB\nOK\nError: keep", "\nOK\nError: keep"),
     ],
-    ids=["double_pad_then_base64", "triple_pad", "double_pad_then_base64_then_bang"],
+    ids=[
+        "double_pad_then_base64",
+        "triple_pad",
+        "double_pad_then_base64_then_bang",
+        "double_pad_glued_stops_before_next_line",
+        "second_token_double_pad_glued_stops_before_next_line",
+    ],
 )
 def test_redact_truncated_private_key_long_double_padding_swallows_glued_base64(body: str, expected_tail: str):
     out, hits = redact_text(PEM_BEGIN + "\n" + body)
-    assert out == REDACTED + "\n"[:0] + expected_tail
+    assert out == REDACTED + expected_tail
+    assert hits == ["private_key_block"]
+
+
+def test_redact_truncated_private_key_glued_double_padding_after_begin_stops_before_next_line():
+    text = PEM_BEGIN + "A" * 28 + "==BBBB\nOK\nError: keep"
+    out, hits = redact_text(text)
+    assert out == f"{REDACTED}\nOK\nError: keep"
     assert hits == ["private_key_block"]
 
 
@@ -522,6 +596,12 @@ def test_redact_truncated_private_key_padded_fragment_in_json_string():
         "someLongConfigKeyName=-1",
         "someLongConfigKeyName=.5",
         "someLongConfigKeyName=/etc/app.conf",
+        "someLongConfigKeyName = unset",
+        "ConnectionRefusedError: [Errno 111] Connection refused",
+        "path=../logs",
+        "path=./logs",
+        "path=~/logs",
+        "user=@alice",
         "status=ok",
         "status==ok",
         "x=1",
@@ -532,6 +612,10 @@ def test_redact_truncated_private_key_keeps_key_value_assignment_after_body(line
     out, hits = redact_text(PEM_BEGIN + "\n" + "A" * 30 + "\n" + line)
     assert out == f"{REDACTED}\n{line}"
     assert hits == ["private_key_block"]
+
+    out_blank, hits_blank = redact_text(PEM_BEGIN + "\n" + "A" * 30 + "\n\n" + line)
+    assert out_blank == f"{REDACTED}\n\n{line}"
+    assert hits_blank == ["private_key_block"]
 
 
 def test_redact_truncated_private_key_padded_fragment_scan_stays_linear():
@@ -547,7 +631,8 @@ def test_redact_truncated_private_key_padded_fragment_scan_stays_linear():
     t1 = time.monotonic()
     out_flood, hits_flood = redact_text(flood)
     elapsed_flood = time.monotonic() - t1
-    assert "B" * 20 not in out_flood
+    leaked_flood = "B" * 20 in out_flood
+    assert not leaked_flood, f"leaked in flood (len={len(out_flood)})"
     assert hits_flood == ["private_key_block"]
     assert elapsed_flood < 2.0
 
@@ -567,6 +652,158 @@ def test_redact_truncated_private_key_rejects_long_assignment_and_false_ellipsis
     out_ext, hits_ext = redact_text(text_ext)
     assert out_ext == f"{REDACTED}\nnotes.txt"
     assert hits_ext == ["private_key_block"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n" + "A" * 40 + "\n\nnormal log line",
+            f"{REDACTED}\n\nnormal log line",
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n" + "A" * 40 + "\n\n",
+            f"{REDACTED}\n\n",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "=\n\n" + "B" * 30,
+            f"{REDACTED}\n\n" + "B" * 30,
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nError: connection refused",
+            f"{REDACTED}\n\nError: connection refused",
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\nnormal log line",
+            f"{REDACTED}\nVersion: GnuPG v2\nnormal log line",
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nnormal log line",
+            f"{REDACTED}\nVersion: GnuPG v2\n\nnormal log line",
+        ),
+    ],
+    ids=[
+        "pgp_blank_line_then_log",
+        "pgp_trailing_blank_lines_at_eof",
+        "padding_stops_before_blank_line",
+        "blank_line_directly_after_begin_then_error",
+        "armor_header_without_base64",
+        "armor_header_blank_line_then_log",
+    ],
+)
+def test_redact_truncated_pem_blank_line_preserves_non_body_tail(text: str, expected: str):
+    out, hits = redact_text(text)
+    assert out == expected
+    assert hits == ["private_key_block"]
+
+
+def test_redact_truncated_pgp_blank_line_in_json_and_jsonl():
+    escaped_raw = '{"k": "-----BEGIN PGP PRIVATE KEY BLOCK-----\\n\\n' + "A" * 40 + '"}'
+    out_raw, hits_raw = redact_text(escaped_raw)
+    assert "A" * 10 not in out_raw
+    assert json.loads(out_raw) == {"k": REDACTED}
+    assert hits_raw == ["private_key_block"]
+
+    out_json, hits_json = redact_json(escaped_raw)
+    assert "A" * 10 not in out_json
+    assert json.loads(out_json) == {"k": REDACTED}
+    assert hits_json == ["private_key_block"]
+
+    escaped_crlf = '{"k": "-----BEGIN PGP PRIVATE KEY BLOCK-----\\r\\n\\r\\n' + "A" * 40 + '"}'
+    out_crlf, hits_crlf = redact_text(escaped_crlf)
+    assert "A" * 10 not in out_crlf
+    assert json.loads(out_crlf) == {"k": REDACTED}
+    assert hits_crlf == ["private_key_block"]
+
+    jsonl_raw = (
+        '{"k": "-----BEGIN PGP PRIVATE KEY BLOCK-----\\n\\n'
+        + "A" * 40
+        + '"}\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n'
+        + "B" * 40
+        + '\n{"seq": 2}'
+    )
+    out_jsonl, hits_jsonl = redact_jsonl(jsonl_raw)
+    assert "A" * 10 not in out_jsonl
+    assert "B" * 10 not in out_jsonl
+    assert out_jsonl.splitlines() == [
+        json.dumps({"k": REDACTED}),
+        REDACTED,
+        '{"seq": 2}',
+    ]
+    assert hits_jsonl == ["private_key_block"]
+
+
+def test_redact_truncated_private_key_blank_line_flood_linear_time():
+    many_blanks = "-----BEGIN PRIVATE KEY-----\n" + "\n" * 100_000 + "normal log line"
+    t0 = time.monotonic()
+    out_blanks, hits_blanks = redact_text(many_blanks)
+    elapsed_blanks = time.monotonic() - t0
+    expected_blanks = f"{REDACTED}\n" + "\n" * 100_000 + "normal log line"
+    assert len(out_blanks) == len(expected_blanks), f"len {len(out_blanks)} != {len(expected_blanks)}"
+    assert out_blanks == expected_blanks if len(out_blanks) < 200 else (
+        out_blanks[:32] == expected_blanks[:32] and out_blanks[-32:] == expected_blanks[-32:]
+    )
+    matches_blanks = out_blanks == expected_blanks
+    assert matches_blanks, "output mismatch on blank-line flood"
+    assert hits_blanks == ["private_key_block"]
+    assert elapsed_blanks < 2.0
+
+    repeated = ("-----BEGIN PRIVATE KEY-----\n" + " \t \n" * 20) * 5000
+    t1 = time.monotonic()
+    out_rep, hits_rep = redact_text(repeated)
+    elapsed_rep = time.monotonic() - t1
+    assert out_rep.startswith(REDACTED)
+    assert hits_rep == ["private_key_block"]
+    assert elapsed_rep < 2.0
+
+    begin_in_header_flood = "Comment: -----BEGIN PRIVATE KEY-----\n" * 4000
+    t2 = time.monotonic()
+    out_hdr_flood, hits_hdr_flood = redact_text(begin_in_header_flood)
+    elapsed_hdr_flood = time.monotonic() - t2
+    expected_hdr_flood = f"Comment: {REDACTED}\n" * 4000
+    matches_hdr_flood = out_hdr_flood == expected_hdr_flood
+    assert matches_hdr_flood, f"mismatch on header flood (len={len(out_hdr_flood)})"
+    assert hits_hdr_flood == ["private_key_block"]
+    assert elapsed_hdr_flood < 0.5
+
+    hdr_then_blanks = "Comment: -----BEGIN PRIVATE KEY-----\n" * 1000 + "\n" * 10_000
+    t3 = time.monotonic()
+    out_hdr_blanks, hits_hdr_blanks = redact_text(hdr_then_blanks)
+    elapsed_hdr_blanks = time.monotonic() - t3
+    expected_hdr_blanks = f"Comment: {REDACTED}\n" * 1000 + "\n" * 10_000
+    matches_hdr_blanks = out_hdr_blanks == expected_hdr_blanks
+    assert matches_hdr_blanks, f"mismatch on header+blank flood (len={len(out_hdr_blanks)})"
+    assert hits_hdr_blanks == ["private_key_block"]
+    assert elapsed_hdr_blanks < 0.5
+
+
+def test_redact_truncated_pgp_armor_header_preserves_json_quote_boundary():
+    raw = '{"k": "-----BEGIN PGP PRIVATE KEY BLOCK-----\\nVersion: GnuPG v2", "next": "keep_me"}\n\nnormalword'
+    expected = '{"k": "' + REDACTED + '\\nVersion: GnuPG v2", "next": "keep_me"}\n\nnormalword'
+    out, hits = redact_text(raw)
+    assert out == expected
+    assert hits == ["private_key_block"]
+    first_line = out.split("\n", 1)[0]
+    assert json.loads(first_line) == {"k": f"{REDACTED}\nVersion: GnuPG v2", "next": "keep_me"}
+
+    out_jsonl, hits_jsonl = redact_jsonl("INFO payload=" + raw)
+    assert out_jsonl == "INFO payload=" + expected
+    assert hits_jsonl == ["private_key_block"]
+
+    single_quoted = "{'k': '-----BEGIN PGP PRIVATE KEY BLOCK-----\\nVersion: GnuPG v2'}\n\nnormalword"
+    out_sq, hits_sq = redact_text(single_quoted)
+    assert out_sq == "{'k': '" + REDACTED + "\\nVersion: GnuPG v2'}\n\nnormalword"
+    assert hits_sq == ["private_key_block"]
+
+    valid_with_body = (
+        '{"k": "-----BEGIN PGP PRIVATE KEY BLOCK-----\\nVersion: GnuPG v2\\n\\n'
+        + "A" * 40
+        + '", "next": "keep_me"}'
+    )
+    out_valid, hits_valid = redact_text(valid_with_body)
+    assert "A" * 10 not in out_valid
+    assert json.loads(out_valid) == {"k": REDACTED, "next": "keep_me"}
+    assert hits_valid == ["private_key_block"]
 
 
 def test_redact_truncated_private_key_linear_time_no_redos():

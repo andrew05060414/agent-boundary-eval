@@ -19,6 +19,9 @@ _TRUNCATION_NOTE_RE = re.compile(
     re.IGNORECASE,
 )
 _ANY_BRACKET_NOTE_RE = re.compile(r"(?:\([^)\r\n]*\)|\[[^\]\r\n]*\]|<[^>\r\n]*>)")
+_PEM_ARMOR_HEADER_RE = re.compile(
+    r"(?:Version|Comment|MessageID|Hash|Charset|Proc-Type|DEK-Info):[^\"'\r\n]*"
+)
 _B64_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
 # Bounded scheme length keeps matching linear on long alphanumeric runs.
 _URL_SCHEME = r"[a-z][a-z0-9+.\-]{0,30}://"
@@ -135,8 +138,19 @@ def _is_assignment_value(view: str, pos: int, line_end: int) -> bool:
     first = view[pos]
     if first in _ASSIGNMENT_VALUE_START:
         return True
-    if first in "-." and pos + 1 < line_end and view[pos + 1] in _ASCII_ALNUM:
-        return True  # key=-1, key=.5; a bare "-" or ".." is a trailing mark, not a value
+    if first == "-" and pos + 1 < line_end and view[pos + 1] in _ASCII_ALNUM:
+        return True  # key=-1; a bare "-" is a trailing mark, not a value
+    if first == ".":
+        # key=.5, path=./logs, path=../logs; bare ".." or "..." is a truncation mark, not a value
+        if pos + 1 < line_end and (view[pos + 1] in _ASCII_ALNUM or view[pos + 1] in "/\\"):
+            return True
+        if pos + 2 < line_end and view[pos + 1] == "." and view[pos + 2] in "/\\":
+            return True
+        return False
+    if first == "@" and pos + 1 < line_end and (view[pos + 1] in _ASCII_ALNUM or view[pos + 1] == "_"):
+        return True  # user=@alice
+    if first == "~" and pos + 1 < line_end and view[pos + 1] in "/\\":
+        return True  # path=~/logs
     if first in "\"'":
         # A quote that closes a JSON/quoted string is not a value; key="x" is.
         after = pos + 1
@@ -146,74 +160,160 @@ def _is_assignment_value(view: str, pos: int, line_end: int) -> bool:
     return False
 
 
-def _pem_token_end(token: str, view: str, token_end: int, line_end: int) -> int | None:
-    """Where the redaction of a base64-looking token ends, or None if it is not truncated-PEM body.
+def _is_diagnostic_or_spaced_assignment(token: str, view: str, token_end: int, line_end: int) -> bool:
+    """Reject plain identifier lines like 'ConnectionRefusedError: ...' or 'someLongKey = unset'."""
+    if token_end >= line_end or "+" in token or "/" in token:
+        return False
+    first = view[token_end]
+    if first == ":":
+        return token_end + 1 == line_end or view[token_end + 1] in " \t"
+    if first in " \t":
+        after = token_end + 1
+        while after < line_end and view[after] in " \t":
+            after += 1
+        return after < line_end and view[after] == "="
+    return False
 
-    Rule: whatever follows a long token on the same line never saves it from redaction. Only a
-    key=value assignment (a single "=" with its value glued on) is left alone, and only short
-    unpadded words need the strict end-of-line / closing-quote / "..." context, because they
-    cannot be told apart from ordinary log words otherwise.
+
+def _pem_token_end(token: str, view: str, token_end: int, line_end: int) -> tuple[int, bool] | None:
+    """Return (end_pos, ended_with_pad) for a base64-looking token, or None if not truncated-PEM body.
+
+    Rule: whatever follows a long token on the same line never saves it from redaction, except
+    clear diagnostic headers ('ExceptionName: ...') and key=value assignments (glued or spaced).
+    Short unpadded words keep the strict end-of-line / closing-quote / truncation-marker context.
     """
     if token.endswith("==") and len(token) >= 20:
         # Padding ends a base64 stream; anything glued on behind it is still key material.
         while token_end < line_end and view[token_end] in _B64_CHARS:
             token_end += 1
-        return token_end
+        return token_end, True
     if token.endswith("="):
-        return None if _is_assignment_value(view, token_end, line_end) else token_end
-    if len(token) >= 20 or _is_valid_short_pem_tail(view[token_end:line_end]):
-        return token_end
+        if _is_assignment_value(view, token_end, line_end):
+            return None
+        return token_end, True
+    if len(token) >= 20:
+        if _is_diagnostic_or_spaced_assignment(token, view, token_end, line_end):
+            return None
+        return token_end, False
+    if _is_valid_short_pem_tail(view[token_end:line_end]):
+        return token_end, False
     return None
 
 
-def _consume_same_line_long_tokens(view: str, pos: int, line_end: int) -> int:
+def _consume_same_line_long_tokens(view: str, pos: int, line_end: int) -> tuple[int, bool]:
     """Consume space-separated >=20-char base64 tokens on the current line."""
+    ended_with_pad = False
     while pos < line_end:
         m = _PEM_SAME_LINE_TOKEN_RE.match(view, pos)
         if m is None or m.end() > line_end:
             break
         token = m.group(1)
-        end = _pem_token_end(token, view, m.end(), line_end) if len(token) >= 20 else None
-        if end is None:
+        matched = _pem_token_end(token, view, m.end(), line_end) if len(token) >= 20 else None
+        if matched is None:
             break
-        pos = end
-        if token.endswith("="):
+        pos, ended_with_pad = matched
+        if ended_with_pad:
             break
-    return pos
+    return pos, ended_with_pad
+
+
+def _next_line_start(view: str, content_end: int) -> int | None:
+    """Return the start index of the line after content_end, or None at EOF."""
+    n = len(view)
+    if content_end >= n:
+        return None
+    if view[content_end] == "\r":
+        return content_end + 2 if content_end + 1 < n and view[content_end + 1] == "\n" else None
+    if view[content_end] == "\n":
+        return content_end + 1
+    return None
+
+
+def _is_armor_header_line(line: str) -> bool:
+    """Match an optional PGP/PEM header line without crossing quotes or BEGIN/END markers."""
+    stripped = line.lstrip(" \t")
+    return (
+        _PEM_ARMOR_HEADER_RE.fullmatch(stripped) is not None
+        and _PEM_BEGIN_RE.search(stripped) is None
+        and _PEM_END_RE.search(stripped) is None
+    )
+
+
+def _lookahead_pem_body_line(
+    view: str, probe: int, allow_armor_header: bool
+) -> tuple[int, int, bool] | None:
+    """Advance across blank lines (and leading armor headers) only if a valid Base64 line follows."""
+    n = len(view)
+    saw_armor_header = False
+    saw_blank_after_header = False
+    while probe < n:
+        content_end = _line_bounds(view, probe)
+        line = view[probe:content_end]
+        if not line.strip(" \t"):
+            if saw_armor_header:
+                saw_blank_after_header = True
+            nxt = _next_line_start(view, content_end)
+            if nxt is None:
+                return None
+            probe = nxt
+            continue
+        if allow_armor_header and not saw_blank_after_header and _is_armor_header_line(line):
+            saw_armor_header = True
+            nxt = _next_line_start(view, content_end)
+            if nxt is None:
+                return None
+            probe = nxt
+            continue
+        if saw_armor_header and not saw_blank_after_header:
+            return None
+        m = _PEM_BODY_TOKEN_RE.match(view, probe)
+        if m is None or m.end(1) > content_end:
+            return None
+        matched = _pem_token_end(m.group(1), view, m.end(1), content_end)
+        if matched is None:
+            return None
+        end, ended_with_pad = matched
+        if not ended_with_pad:
+            end, ended_with_pad = _consume_same_line_long_tokens(view, end, content_end)
+        return end, content_end, ended_with_pad
+    return None
 
 
 def _truncated_pem_end(view: str, start: int) -> int:
     """Scan past base64 body lines of a PEM block cut off before its END marker."""
     pos = start
     n = len(view)
+    has_body = False
+    ended_with_pad = False
     if pos < n and view[pos] not in " \t\r\n":
-        m = _PEM_BODY_TOKEN_RE.match(view, pos)
-        if m and (end := _pem_token_end(m.group(1), view, m.end(1), _line_bounds(view, pos))) is not None:
-            pos = end
-    if pos == start or view[pos - 1] != "=":
-        pos = _consume_same_line_long_tokens(view, pos, _line_bounds(view, pos))
-    if pos > start:
         content_end = _line_bounds(view, pos)
-        if view[pos:content_end].strip(" \t") or view[pos - 1] == "=":
-            return pos
+        m = _PEM_BODY_TOKEN_RE.match(view, pos)
+        if m and m.end(1) <= content_end:
+            matched = _pem_token_end(m.group(1), view, m.end(1), content_end)
+            if matched is not None:
+                pos, ended_with_pad = matched
+                has_body = True
+    if not ended_with_pad:
+        content_end = _line_bounds(view, pos)
+        next_pos, ended_with_pad = _consume_same_line_long_tokens(view, pos, content_end)
+        if next_pos > pos:
+            pos = next_pos
+            has_body = True
+    if has_body and (ended_with_pad or view[pos : _line_bounds(view, pos)].strip(" \t")):
+        return pos
     while pos < n:
-        scan = pos
-        while scan < n and view[scan] in " \t":
-            scan += 1
-        if scan < n and view[scan] == "\r":
-            scan += 1
-        if scan >= n or view[scan] != "\n":
+        content_end = _line_bounds(view, pos)
+        if view[pos:content_end].strip(" \t"):
             break
-        line_start = scan + 1
-        content_end = _line_bounds(view, line_start)
-        m = _PEM_BODY_TOKEN_RE.match(view, line_start)
-        if m is None or m.end(1) > content_end:
+        probe = _next_line_start(view, content_end)
+        if probe is None:
             break
-        end = _pem_token_end(m.group(1), view, m.end(1), content_end)
-        if end is None:
+        found_line = _lookahead_pem_body_line(view, probe, allow_armor_header=not has_body)
+        if found_line is None:
             break
-        pos = _consume_same_line_long_tokens(view, end, content_end)
-        if view[pos:content_end].strip(" \t") or view[pos - 1] == "=":
+        pos, line_end, ended_with_pad = found_line
+        has_body = True
+        if ended_with_pad or view[pos:line_end].strip(" \t"):
             break
     return pos
 
