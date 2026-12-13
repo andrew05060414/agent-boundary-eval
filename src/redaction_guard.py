@@ -244,12 +244,14 @@ def _lookahead_pem_body_line(
 ) -> tuple[int, int, bool] | None:
     """Advance across blank lines (and leading armor headers) only if a valid Base64 line follows."""
     n = len(view)
+    crossed_blank = False
     saw_armor_header = False
     saw_blank_after_header = False
     while probe < n:
         content_end = _line_bounds(view, probe)
         line = view[probe:content_end]
         if not line.strip(" \t"):
+            crossed_blank = True
             if saw_armor_header:
                 saw_blank_after_header = True
             nxt = _next_line_start(view, content_end)
@@ -275,6 +277,10 @@ def _lookahead_pem_body_line(
         end, ended_with_pad = matched
         if not ended_with_pad:
             end, ended_with_pad = _consume_same_line_long_tokens(view, end, content_end)
+        if crossed_blank and not ended_with_pad and m.group(1).isalnum():
+            tail = view[end:content_end]
+            if re.match(r"[ \t]+\w", tail):
+                return None
         return end, content_end, ended_with_pad
     return None
 
