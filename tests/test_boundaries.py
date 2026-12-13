@@ -618,6 +618,35 @@ def test_redact_truncated_private_key_keeps_key_value_assignment_after_body(line
     assert hits_blank == ["private_key_block"]
 
 
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "\n\nAuthenticationSucceeded for user alice\nOK",
+        "\r\n \t\r\n\r\n  AuthenticationSucceeded\tuser=alice\r\nnext log",
+        "\n\nAuthenticationSucceeded ConnectionEstablished for alice\nOK",
+    ],
+)
+def test_truncated_pem_preserves_event_after_blank_line(tail: str):
+    text = PEM_BEGIN + "\n" + "A" * 30 + tail
+    assert redact_text(text) == (REDACTED + tail, ["private_key_block"])
+
+
+@pytest.mark.parametrize(
+    "fragment, suffix",
+    [
+        ("B" * 30, " (output truncated)"),
+        ("B" * 30, " (log cut)"),
+        ("B" * 30, " ..."),
+        ("B" * 30 + " " + "C" * 20, ""),
+        ("B" * 28 + "==BBBB", ""),
+        ("B" * 29 + "=", " remaining text"),
+    ],
+)
+def test_truncated_pem_redacts_fragments_after_blank_line(fragment: str, suffix: str):
+    text = PEM_BEGIN + "\n" + "A" * 30 + "\n\n" + fragment + suffix + "\nError: keep"
+    assert redact_text(text) == (REDACTED + suffix + "\nError: keep", ["private_key_block"])
+
+
 def test_redact_truncated_private_key_padded_fragment_scan_stays_linear():
     many_tokens = PEM_BEGIN + "\n" + "A" * 30 + (" " + "B" * 20) * 30_000 + " " + "C" * 29 + "=!"
     t0 = time.monotonic()
