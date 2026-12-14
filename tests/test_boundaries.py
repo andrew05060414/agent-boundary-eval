@@ -662,6 +662,12 @@ def test_truncated_pem_redacts_fragments_after_blank_line(fragment: str, suffix:
     assert redact_text(text) == (REDACTED + suffix + "\nError: keep", ["private_key_block"])
 
 
+@pytest.mark.parametrize("prefix", ["\n", " ", "\n" + "A" * 30 + " "])
+def test_short_double_padding_with_glued_data_on_same_line(prefix: str):
+    text = PEM_BEGIN + prefix + "+w==BBBB!\nOK"
+    assert redact_text(text) == (REDACTED + "!\nOK", ["private_key_block"])
+
+
 @pytest.mark.parametrize(
     "fragment, suffix",
     [("+w==BBBB", ""), ("/w==BBBB", ""), ("QQQ=", " [cut]"), ("QQQ=", "...")],

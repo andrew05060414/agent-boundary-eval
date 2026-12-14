@@ -14,10 +14,7 @@ _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_SAME_LINE_TOKEN_RE = re.compile(r"[ \t]+([A-Za-z0-9+/]+={0,2})")
 _PEM_BODY_TOKEN_RE = re.compile(r"[ \t]*([A-Za-z0-9+/]+={0,2})")
-_TRUNCATION_NOTE_RE = re.compile(
-    r"(?:\([^)\r\n]*truncat[^)\r\n]*\)|\[[^\]\r\n]*truncat[^\]\r\n]*\]|<[^>\r\n]*truncat[^>\r\n]*>)",
-    re.IGNORECASE,
-)
+_TRUNCATION_KEYWORD_RE = re.compile(r"truncat|cut|omit|snip", re.IGNORECASE)
 _ANY_BRACKET_NOTE_RE = re.compile(r"(?:\([^)\r\n]*\)|\[[^\]\r\n]*\]|<[^>\r\n]*>)")
 _PEM_ARMOR_HEADER_RE = re.compile(
     r"(?:Version|Comment|MessageID|Hash|Charset|Proc-Type|DEK-Info):[^\"'\r\n]*"
@@ -109,8 +106,8 @@ def _is_quote_or_end(s: str) -> bool:
     return False
 
 
-def _is_valid_short_pem_tail(rest: str) -> bool:
-    """Allow short (<20 char) base64 tokens only before EOL, closing quotes, or truncation markers."""
+def _is_pem_terminator(rest: str) -> bool:
+    """Recognize EOL, a closing quote, or a truncation marker after an ambiguous token."""
     trimmed = rest.lstrip(" \t")
     if not trimmed:
         return True
@@ -120,8 +117,10 @@ def _is_valid_short_pem_tail(rest: str) -> bool:
             if m := _ANY_BRACKET_NOTE_RE.match(after):
                 after = after[m.end() :]
             return _is_quote_or_end(after)
-    if m := _TRUNCATION_NOTE_RE.match(trimmed):
-        return _is_quote_or_end(trimmed[m.end() :])
+    # Find the closing delimiter once, even if an unclosed note repeats the keyword.
+    if m := _ANY_BRACKET_NOTE_RE.match(trimmed):
+        keyword = _TRUNCATION_KEYWORD_RE.search(trimmed, 0, m.end())
+        return keyword is not None and _is_quote_or_end(trimmed[m.end() :])
     return _is_quote_or_end(trimmed)
 
 
@@ -175,40 +174,46 @@ def _is_diagnostic_or_spaced_assignment(token: str, view: str, token_end: int, l
     return False
 
 
-def _pem_token_end(token: str, view: str, token_end: int, line_end: int) -> tuple[int, bool] | None:
-    """Return (end_pos, ended_with_pad) for a base64-looking token, or None if not truncated-PEM body.
+def _has_unambiguous_double_padding(token: str) -> bool:
+    return token.endswith("==") and (len(token) >= 20 or "+" in token or "/" in token)
 
-    Rule: whatever follows a long token on the same line never saves it from redaction, except
-    clear diagnostic headers ('ExceptionName: ...') and key=value assignments (glued or spaced).
-    Short unpadded words keep the strict end-of-line / closing-quote / truncation-marker context.
-    """
-    if token.endswith("==") and len(token) >= 20:
+
+def _pem_token_end(
+    token: str, view: str, token_end: int, line_end: int, *, crossed_blank: bool = False
+) -> tuple[int, bool] | None:
+    """Return (end_pos, ended_with_pad) for a body token, or None for ordinary log text."""
+    if _has_unambiguous_double_padding(token):
         # Padding ends a base64 stream; anything glued on behind it is still key material.
         while token_end < line_end and view[token_end] in _B64_CHARS:
             token_end += 1
         return token_end, True
     if token.endswith("="):
+        if len(token) < 20 and not token.endswith("=="):
+            # A short field can have any value, including whitespace or structured data.
+            return (token_end, True) if _is_pem_terminator(view[token_end:line_end]) else None
         if _is_assignment_value(view, token_end, line_end):
             return None
         return token_end, True
     if len(token) >= 20:
-        if _is_diagnostic_or_spaced_assignment(token, view, token_end, line_end):
+        if not crossed_blank and _is_diagnostic_or_spaced_assignment(token, view, token_end, line_end):
             return None
         return token_end, False
-    if _is_valid_short_pem_tail(view[token_end:line_end]):
+    if _is_pem_terminator(view[token_end:line_end]):
         return token_end, False
     return None
 
 
-def _consume_same_line_long_tokens(view: str, pos: int, line_end: int) -> tuple[int, bool]:
-    """Consume space-separated >=20-char base64 tokens on the current line."""
+def _consume_same_line_tokens(view: str, pos: int, line_end: int) -> tuple[int, bool]:
+    """Consume long fragments or clearly double-padded fragments on the current line."""
     ended_with_pad = False
     while pos < line_end:
         m = _PEM_SAME_LINE_TOKEN_RE.match(view, pos)
         if m is None or m.end() > line_end:
             break
         token = m.group(1)
-        matched = _pem_token_end(token, view, m.end(), line_end) if len(token) >= 20 else None
+        if len(token) < 20 and not _has_unambiguous_double_padding(token):
+            break
+        matched = _pem_token_end(token, view, m.end(), line_end)
         if matched is None:
             break
         pos, ended_with_pad = matched
@@ -271,15 +276,16 @@ def _lookahead_pem_body_line(
         m = _PEM_BODY_TOKEN_RE.match(view, probe)
         if m is None or m.end(1) > content_end:
             return None
-        matched = _pem_token_end(m.group(1), view, m.end(1), content_end)
+        token = m.group(1)
+        matched = _pem_token_end(token, view, m.end(1), content_end, crossed_blank=crossed_blank)
         if matched is None:
             return None
         end, ended_with_pad = matched
         if not ended_with_pad:
-            end, ended_with_pad = _consume_same_line_long_tokens(view, end, content_end)
-        if crossed_blank and not ended_with_pad and m.group(1).isalnum():
-            tail = view[end:content_end]
-            if re.match(r"[ \t]+\w", tail):
+            end, ended_with_pad = _consume_same_line_tokens(view, end, content_end)
+        # Check after consuming adjacent fragments so a split body still counts as one line.
+        if crossed_blank and not ended_with_pad and token.isalpha() and len(token) >= 20:
+            if not _is_pem_terminator(view[end:content_end]):
                 return None
         return end, content_end, ended_with_pad
     return None
@@ -301,7 +307,7 @@ def _truncated_pem_end(view: str, start: int) -> int:
                 has_body = True
     if not ended_with_pad:
         content_end = _line_bounds(view, pos)
-        next_pos, ended_with_pad = _consume_same_line_long_tokens(view, pos, content_end)
+        next_pos, ended_with_pad = _consume_same_line_tokens(view, pos, content_end)
         if next_pos > pos:
             pos = next_pos
             has_body = True
