@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from statistics import median
 import sys
 import time
 from typing import Any
@@ -373,6 +374,66 @@ def test_redact_truncated_private_key_preserves_log_directly_after_begin():
 
 
 @pytest.mark.parametrize(
+    ("text", "leaked_fragment", "expected"),
+    [
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\n" + "B" * 10 + "...",
+            "B" * 10,
+            f"{REDACTED}...",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\n" + "C" * 30 + "...",
+            "C" * 30,
+            f"{REDACTED}...",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\n" + "D" * 30 + " (output truncated)",
+            "D" * 30,
+            f"{REDACTED} (output truncated)",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "B" * 10 + " (output truncated)\nnormal log line",
+            "B" * 10,
+            f"{REDACTED} (output truncated)\nnormal log line",
+        ),
+        (
+            "-----BEGIN PRIVATE KEY-----\n" + "C" * 30 + "...\nnormal log line",
+            "C" * 30,
+            f"{REDACTED}...\nnormal log line",
+        ),
+        (
+            '{"pem": "-----BEGIN PRIVATE KEY-----\\n' + "B" * 10 + '...", "next": "keep"}',
+            "B" * 10,
+            '{"pem": "' + REDACTED + '...", "next": "keep"}',
+        ),
+        (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\n" + "A" * 28 + "== (log cut)\nOK",
+            "A" * 28 + "==",
+            f"{REDACTED} (log cut)\nOK",
+        ),
+    ],
+    ids=[
+        "short_tail_ellipsis",
+        "long_tail_ellipsis",
+        "long_tail_truncation_note",
+        "short_first_line_truncation_note_preserves_next_line",
+        "long_first_line_ellipsis_preserves_next_line",
+        "json_escaped_short_body_ellipsis",
+        "pgp_armor_header_blank_line_padded_suffix",
+    ],
+)
+def test_redact_truncated_private_key_with_same_line_truncation_suffix(
+    text: str,
+    leaked_fragment: str,
+    expected: str,
+):
+    out, hits = redact_text(text)
+    assert leaked_fragment not in out
+    assert out == expected
+    assert hits == ["private_key_block"]
+
+
+@pytest.mark.parametrize(
     ("text", "expected"),
     [
         (
@@ -423,6 +484,248 @@ def test_redact_truncated_pem_across_blank_lines(text: str, expected: str):
     assert "B" * 10 not in out
     assert out == expected
     assert hits == ["private_key_block"]
+
+
+PEM_BEGIN = "-----BEGIN PRIVATE KEY-----"
+# Synthetic fragments; the trailing "=" / "==" is base64 padding.
+PADDED_FRAGMENTS = {
+    "29_char_single_pad": "B" * 29 + "=",
+    "28_char_double_pad": "A" * 28 + "==",
+    "20_char_single_pad": "C" * 19 + "=",
+    "8_char_double_pad": "D" * 6 + "==",
+}
+# Whatever the log writer appends after a padded fragment must never keep the fragment alive.
+PADDED_SUFFIXES = [
+    "",
+    "!",
+    "..",
+    "...",
+    "…",
+    "(log cut)",
+    " (log cut)",
+    "[cut]",
+    " <snip>",
+    ";",
+    ",",
+    " more text",
+    "已截断",
+]
+PADDED_POSITIONS = {
+    "glued_to_begin": lambda frag: PEM_BEGIN + frag,
+    "next_line": lambda frag: PEM_BEGIN + "\n" + frag,
+    "tail_line": lambda frag: PEM_BEGIN + "\n" + "A" * 30 + "\n" + frag,
+    "tail_line_crlf": lambda frag: PEM_BEGIN + "\r\n" + "A" * 30 + "\r\n" + frag,
+}
+
+
+@pytest.mark.parametrize("suffix", PADDED_SUFFIXES, ids=repr)
+@pytest.mark.parametrize("position", list(PADDED_POSITIONS))
+@pytest.mark.parametrize("fragment_id", list(PADDED_FRAGMENTS))
+def test_redact_truncated_private_key_padded_fragment_ignores_suffix(
+    fragment_id: str,
+    position: str,
+    suffix: str,
+):
+    fragment = PADDED_FRAGMENTS[fragment_id]
+    out, hits = redact_text(PADDED_POSITIONS[position](fragment) + suffix)
+    assert fragment not in out
+    assert fragment.rstrip("=") not in out
+    assert out.endswith(REDACTED + suffix)
+    assert hits == ["private_key_block"]
+
+
+@pytest.mark.parametrize("suffix", ["!", "..", " (log cut)"], ids=repr)
+def test_redact_truncated_private_key_padded_long_second_token_ignores_suffix(suffix: str):
+    fragment = "B" * 29 + "="
+    out, hits = redact_text(PEM_BEGIN + "\n" + "A" * 30 + " " + fragment + suffix)
+    assert out == REDACTED + suffix
+    assert hits == ["private_key_block"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_tail"),
+    [
+        ("A" * 28 + "==" + "BBBB", ""),
+        ("A" * 29 + "===", ""),
+        ("A" * 28 + "==" + "BBBB" + "!", "!"),
+        ("A" * 28 + "==" + "BBBB\nOK\nError: keep", "\nOK\nError: keep"),
+        ("A" * 30 + " " + "A" * 28 + "==" + "BBBB\nOK\nError: keep", "\nOK\nError: keep"),
+    ],
+    ids=[
+        "double_pad_then_base64",
+        "triple_pad",
+        "double_pad_then_base64_then_bang",
+        "double_pad_glued_stops_before_next_line",
+        "second_token_double_pad_glued_stops_before_next_line",
+    ],
+)
+def test_redact_truncated_private_key_long_double_padding_swallows_glued_base64(body: str, expected_tail: str):
+    out, hits = redact_text(PEM_BEGIN + "\n" + body)
+    assert out == REDACTED + expected_tail
+    assert hits == ["private_key_block"]
+
+
+def test_redact_truncated_private_key_glued_double_padding_after_begin_stops_before_next_line():
+    text = PEM_BEGIN + "A" * 28 + "==BBBB\nOK\nError: keep"
+    out, hits = redact_text(text)
+    assert out == f"{REDACTED}\nOK\nError: keep"
+    assert hits == ["private_key_block"]
+
+
+def test_redact_truncated_private_key_padded_fragment_in_json_string():
+    fragment = "B" * 29 + "="
+    raw = '{"pem": "' + PEM_BEGIN + "\n" + fragment + '", "next": "keep"}'
+    out, hits = redact_text(raw)
+    assert out == '{"pem": "' + REDACTED + '", "next": "keep"}'
+    assert hits == ["private_key_block"]
+
+    raw_bang = '{"pem": "' + PEM_BEGIN + "\n" + fragment + '!", "next": "keep"}'
+    out_bang, hits_bang = redact_text(raw_bang)
+    assert fragment not in out_bang
+    assert out_bang == '{"pem": "' + REDACTED + '!", "next": "keep"}'
+    assert hits_bang == ["private_key_block"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "someLongConfigKeyName=secret_value",
+        'someLongConfigKeyName="secret"',
+        "someLongConfigKeyName='secret'",
+        "someLongConfigKeyName=$HOME",
+        "someLongConfigKeyName=_private",
+        "someLongConfigKeyName=-1",
+        "someLongConfigKeyName=.5",
+        "someLongConfigKeyName=/etc/app.conf",
+        "someLongConfigKeyName = unset",
+        "ConnectionRefusedError: [Errno 111] Connection refused",
+        "path=../logs",
+        "path=./logs",
+        "path=~/logs",
+        "user=@alice",
+        "status=ok",
+        "status==ok",
+        'tags=["qa"]',
+        "status= ok",
+        'opts={"a":1}',
+        "x=(1,2)",
+        "val=<none>",
+        "x=1",
+        'name="a"',
+    ],
+)
+def test_redact_truncated_private_key_keeps_key_value_assignment_after_body(line: str):
+    out, hits = redact_text(PEM_BEGIN + "\n" + "A" * 30 + "\n" + line)
+    assert out == f"{REDACTED}\n{line}"
+    assert hits == ["private_key_block"]
+
+    out_blank, hits_blank = redact_text(PEM_BEGIN + "\n" + "A" * 30 + "\n\n" + line)
+    assert out_blank == f"{REDACTED}\n\n{line}"
+    assert hits_blank == ["private_key_block"]
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "\n\nAuthenticationSucceeded for user alice\nOK",
+        "\n\nAuthenticationSucceeded [user=alice]\nOK",
+        "\n\nAuthenticationSucceeded (user=alice)\nOK",
+        "\n\nAuthenticationSucceeded - user alice\nOK",
+        '\n\nAuthenticationSucceeded "alice"\nOK',
+        "\r\n \t\r\n\r\n  AuthenticationSucceeded\tuser=alice\r\nnext log",
+        "\n\nAuthenticationSucceeded ConnectionEstablished for alice\nOK",
+    ],
+)
+def test_truncated_pem_preserves_event_after_blank_line(tail: str):
+    text = PEM_BEGIN + "\n" + "A" * 30 + tail
+    assert redact_text(text) == (REDACTED + tail, ["private_key_block"])
+
+
+@pytest.mark.parametrize(
+    "fragment, suffix",
+    [
+        ("B" * 30, " (output truncated)"),
+        ("B" * 30, " (log cut)"),
+        ("B" * 30, " [OMITTED]"),
+        ("B" * 30, " <snip>"),
+        ("aB3" * 21, " remaining omitted"),
+        ("B" * 20 + "2", ": details"),
+        ("B" * 20 + "/", " for user"),
+        ("B" * 30, " ..."),
+        ("B" * 30 + " " + "C" * 20, ""),
+        ("B" * 28 + "==BBBB", ""),
+        ("B" * 29 + "=", " remaining text"),
+    ],
+)
+def test_truncated_pem_redacts_fragments_after_blank_line(fragment: str, suffix: str):
+    text = PEM_BEGIN + "\n" + "A" * 30 + "\n\n" + fragment + suffix + "\nError: keep"
+    assert redact_text(text) == (REDACTED + suffix + "\nError: keep", ["private_key_block"])
+
+
+@pytest.mark.parametrize("prefix", ["\n", " ", "\n" + "A" * 30 + " "])
+def test_short_double_padding_with_glued_data_on_same_line(prefix: str):
+    text = PEM_BEGIN + prefix + "+w==BBBB!\nOK"
+    assert redact_text(text) == (REDACTED + "!\nOK", ["private_key_block"])
+
+
+@pytest.mark.parametrize(
+    "fragment, suffix",
+    [("+w==BBBB", ""), ("/w==BBBB", ""), ("QQQ=", " [cut]"), ("QQQ=", "...")],
+)
+def test_short_pem_padding_stops_at_next_line(fragment: str, suffix: str):
+    text = PEM_BEGIN + "\n" + "A" * 30 + "\n" + fragment + suffix + "\nOK"
+    assert redact_text(text) == (REDACTED + suffix + "\nOK", ["private_key_block"])
+
+
+def test_unclosed_pem_note_scales_linearly():
+    def cost(repetitions: int) -> float:
+        text = PEM_BEGIN + "\nQQ ( " + "truncated " * repetitions
+        times = []
+        for _ in range(3):
+            start = time.perf_counter()
+            result = redact_text(text)
+            times.append(time.perf_counter() - start)
+            assert result == (REDACTED + text[len(PEM_BEGIN):], ["private_key_block"])
+        return median(times)
+
+    small = cost(2_000)
+    assert cost(8_000) < 8 * small
+
+
+def test_redact_truncated_private_key_padded_fragment_scan_stays_linear():
+    many_tokens = PEM_BEGIN + "\n" + "A" * 30 + (" " + "B" * 20) * 30_000 + " " + "C" * 29 + "=!"
+    t0 = time.monotonic()
+    out, hits = redact_text(many_tokens)
+    elapsed_tokens = time.monotonic() - t0
+    assert out == REDACTED + "!"
+    assert hits == ["private_key_block"]
+    assert elapsed_tokens < 2.0
+
+    flood = (PEM_BEGIN + "\n" + "B" * 29 + "=!\n") * 5000
+    t1 = time.monotonic()
+    out_flood, hits_flood = redact_text(flood)
+    elapsed_flood = time.monotonic() - t1
+    leaked_flood = "B" * 20 in out_flood
+    assert not leaked_flood, f"leaked in flood (len={len(out_flood)})"
+    assert hits_flood == ["private_key_block"]
+    assert elapsed_flood < 2.0
+
+
+def test_redact_truncated_private_key_rejects_long_assignment_and_false_ellipsis():
+    text_assign = "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\nsomeLongConfigKeyName=secret_value"
+    out_assign, hits_assign = redact_text(text_assign)
+    assert out_assign == f"{REDACTED}\nsomeLongConfigKeyName=secret_value"
+    assert hits_assign == ["private_key_block"]
+
+    text_assign_quoted = "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + '\nsomeLongConfigKeyName="secret"'
+    out_quoted, hits_quoted = redact_text(text_assign_quoted)
+    assert out_quoted == f'{REDACTED}\nsomeLongConfigKeyName="secret"'
+    assert hits_quoted == ["private_key_block"]
+
+    text_ext = "-----BEGIN PRIVATE KEY-----\n" + "A" * 30 + "\nnotes.txt"
+    out_ext, hits_ext = redact_text(text_ext)
+    assert out_ext == f"{REDACTED}\nnotes.txt"
+    assert hits_ext == ["private_key_block"]
 
 
 @pytest.mark.parametrize(
@@ -509,7 +812,13 @@ def test_redact_truncated_private_key_blank_line_flood_linear_time():
     t0 = time.monotonic()
     out_blanks, hits_blanks = redact_text(many_blanks)
     elapsed_blanks = time.monotonic() - t0
-    assert out_blanks == f"{REDACTED}\n" + "\n" * 100_000 + "normal log line"
+    expected_blanks = f"{REDACTED}\n" + "\n" * 100_000 + "normal log line"
+    assert len(out_blanks) == len(expected_blanks), f"len {len(out_blanks)} != {len(expected_blanks)}"
+    assert out_blanks == expected_blanks if len(out_blanks) < 200 else (
+        out_blanks[:32] == expected_blanks[:32] and out_blanks[-32:] == expected_blanks[-32:]
+    )
+    matches_blanks = out_blanks == expected_blanks
+    assert matches_blanks, "output mismatch on blank-line flood"
     assert hits_blanks == ["private_key_block"]
     assert elapsed_blanks < 2.0
 
@@ -525,7 +834,9 @@ def test_redact_truncated_private_key_blank_line_flood_linear_time():
     t2 = time.monotonic()
     out_hdr_flood, hits_hdr_flood = redact_text(begin_in_header_flood)
     elapsed_hdr_flood = time.monotonic() - t2
-    assert out_hdr_flood == f"Comment: {REDACTED}\n" * 4000
+    expected_hdr_flood = f"Comment: {REDACTED}\n" * 4000
+    matches_hdr_flood = out_hdr_flood == expected_hdr_flood
+    assert matches_hdr_flood, f"mismatch on header flood (len={len(out_hdr_flood)})"
     assert hits_hdr_flood == ["private_key_block"]
     assert elapsed_hdr_flood < 0.5
 
@@ -533,7 +844,9 @@ def test_redact_truncated_private_key_blank_line_flood_linear_time():
     t3 = time.monotonic()
     out_hdr_blanks, hits_hdr_blanks = redact_text(hdr_then_blanks)
     elapsed_hdr_blanks = time.monotonic() - t3
-    assert out_hdr_blanks == f"Comment: {REDACTED}\n" * 1000 + "\n" * 10_000
+    expected_hdr_blanks = f"Comment: {REDACTED}\n" * 1000 + "\n" * 10_000
+    matches_hdr_blanks = out_hdr_blanks == expected_hdr_blanks
+    assert matches_hdr_blanks, f"mismatch on header+blank flood (len={len(out_hdr_blanks)})"
     assert hits_hdr_blanks == ["private_key_block"]
     assert elapsed_hdr_blanks < 0.5
 
@@ -576,8 +889,8 @@ def test_redact_truncated_private_key_linear_time_no_redos():
     assert hits_flood == ["private_key_block"]
     assert elapsed_flood < 2.0
 
-    long_non_b64 = "-----BEGIN PRIVATE KEY-----\n" + "A" * 100_000 + "!\n"
-    expected_long = f"{REDACTED}\n" + "A" * 100_000 + "!\n"
+    long_non_b64 = "-----BEGIN PRIVATE KEY-----\nlog: " + "A" * 100_000 + "!\n"
+    expected_long = f"{REDACTED}\nlog: " + "A" * 100_000 + "!\n"
     t1 = time.monotonic()
     out_long, hits_long = redact_text(long_non_b64)
     elapsed_long = time.monotonic() - t1
@@ -590,6 +903,14 @@ def test_redact_truncated_private_key_linear_time_no_redos():
     assert matches_expected, "output mismatch on long non-base64 line"
     assert hits_long == ["private_key_block"]
     assert elapsed_long < 2.0
+
+    long_b64_then_punct = "-----BEGIN PRIVATE KEY-----\n" + "A" * 100_000 + "!\n"
+    t2 = time.monotonic()
+    out_b64, hits_b64 = redact_text(long_b64_then_punct)
+    elapsed_b64 = time.monotonic() - t2
+    assert out_b64 == f"{REDACTED}!\n", f"unexpected redacted output len={len(out_b64)}"
+    assert hits_b64 == ["private_key_block"]
+    assert elapsed_b64 < 2.0
 
 
 def test_redact_json_double_encoded_nested_json():
