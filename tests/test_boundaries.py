@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from statistics import median
 import sys
 import time
 from typing import Any
@@ -604,6 +605,11 @@ def test_redact_truncated_private_key_padded_fragment_in_json_string():
         "user=@alice",
         "status=ok",
         "status==ok",
+        'tags=["qa"]',
+        "status= ok",
+        'opts={"a":1}',
+        "x=(1,2)",
+        "val=<none>",
         "x=1",
         'name="a"',
     ],
@@ -622,6 +628,10 @@ def test_redact_truncated_private_key_keeps_key_value_assignment_after_body(line
     "tail",
     [
         "\n\nAuthenticationSucceeded for user alice\nOK",
+        "\n\nAuthenticationSucceeded [user=alice]\nOK",
+        "\n\nAuthenticationSucceeded (user=alice)\nOK",
+        "\n\nAuthenticationSucceeded - user alice\nOK",
+        '\n\nAuthenticationSucceeded "alice"\nOK',
         "\r\n \t\r\n\r\n  AuthenticationSucceeded\tuser=alice\r\nnext log",
         "\n\nAuthenticationSucceeded ConnectionEstablished for alice\nOK",
     ],
@@ -636,6 +646,11 @@ def test_truncated_pem_preserves_event_after_blank_line(tail: str):
     [
         ("B" * 30, " (output truncated)"),
         ("B" * 30, " (log cut)"),
+        ("B" * 30, " [OMITTED]"),
+        ("B" * 30, " <snip>"),
+        ("aB3" * 21, " remaining omitted"),
+        ("B" * 20 + "2", ": details"),
+        ("B" * 20 + "/", " for user"),
         ("B" * 30, " ..."),
         ("B" * 30 + " " + "C" * 20, ""),
         ("B" * 28 + "==BBBB", ""),
@@ -645,6 +660,30 @@ def test_truncated_pem_preserves_event_after_blank_line(tail: str):
 def test_truncated_pem_redacts_fragments_after_blank_line(fragment: str, suffix: str):
     text = PEM_BEGIN + "\n" + "A" * 30 + "\n\n" + fragment + suffix + "\nError: keep"
     assert redact_text(text) == (REDACTED + suffix + "\nError: keep", ["private_key_block"])
+
+
+@pytest.mark.parametrize(
+    "fragment, suffix",
+    [("+w==BBBB", ""), ("/w==BBBB", ""), ("QQQ=", " [cut]"), ("QQQ=", "...")],
+)
+def test_short_pem_padding_stops_at_next_line(fragment: str, suffix: str):
+    text = PEM_BEGIN + "\n" + "A" * 30 + "\n" + fragment + suffix + "\nOK"
+    assert redact_text(text) == (REDACTED + suffix + "\nOK", ["private_key_block"])
+
+
+def test_unclosed_pem_note_scales_linearly():
+    def cost(repetitions: int) -> float:
+        text = PEM_BEGIN + "\nQQ ( " + "truncated " * repetitions
+        times = []
+        for _ in range(3):
+            start = time.perf_counter()
+            result = redact_text(text)
+            times.append(time.perf_counter() - start)
+            assert result == (REDACTED + text[len(PEM_BEGIN):], ["private_key_block"])
+        return median(times)
+
+    small = cost(2_000)
+    assert cost(8_000) < 8 * small
 
 
 def test_redact_truncated_private_key_padded_fragment_scan_stays_linear():
