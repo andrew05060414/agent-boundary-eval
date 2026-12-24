@@ -14,6 +14,7 @@ _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _PEM_SAME_LINE_TOKEN_RE = re.compile(r"[ \t]+([A-Za-z0-9+/]+={0,2})")
 _PEM_BODY_TOKEN_RE = re.compile(r"[ \t]*([A-Za-z0-9+/]+={0,2})")
+_PEM_NON_ALPHA_RE = re.compile(r"[0-9+/]")
 _TRUNCATION_KEYWORD_RE = re.compile(r"truncat|cut|omit|snip", re.IGNORECASE)
 _ANY_BRACKET_NOTE_RE = re.compile(r"(?:\([^)\r\n]*\)|\[[^\]\r\n]*\]|<[^>\r\n]*>)")
 _PEM_ARMOR_HEADER_RE = re.compile(
@@ -283,10 +284,15 @@ def _lookahead_pem_body_line(
         end, ended_with_pad = matched
         if not ended_with_pad:
             end, ended_with_pad = _consume_same_line_tokens(view, end, content_end)
-        # Check after consuming adjacent fragments so a split body still counts as one line.
-        if crossed_blank and not ended_with_pad and token.isalpha() and len(token) >= 20:
-            if not _is_pem_terminator(view[end:content_end]):
-                return None
+        # Only alphabetic fragments can be ordinary words. Exclude the log suffix.
+        if (
+            crossed_blank
+            and not ended_with_pad
+            and len(token) >= 20
+            and not _PEM_NON_ALPHA_RE.search(view, m.start(1), end)
+            and not _is_pem_terminator(view[end:content_end])
+        ):
+            return None
         return end, content_end, ended_with_pad
     return None
 

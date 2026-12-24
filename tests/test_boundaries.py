@@ -662,6 +662,27 @@ def test_truncated_pem_redacts_fragments_after_blank_line(fragment: str, suffix:
     assert redact_text(text) == (REDACTED + suffix + "\nError: keep", ["private_key_block"])
 
 
+@pytest.mark.parametrize("newline, separator", [("\n", " "), ("\r\n", "\t")])
+@pytest.mark.parametrize("unit", ["aB3x", "aBc+", "aBc/"])
+@pytest.mark.parametrize("mixed_first", [False, True])
+def test_split_pem_after_blank_line(newline, separator, unit, mixed_first):
+    alpha, mixed = "B" * 24, unit * 10
+    parts = (mixed, alpha) if mixed_first else (alpha, mixed)
+    suffix = " - cut" + newline + "OK"
+    text = newline.join([PEM_BEGIN, "A" * 32, "", separator.join(parts)]) + suffix
+    expected = REDACTED + suffix
+    hits = ["private_key_block"]
+    assert redact_text(text) == (expected, hits)
+
+    raw = json.dumps({"pem": text, "next": "keep"})
+    record = {"pem": expected, "next": "keep"}
+    clean, json_hits = redact_json(raw)
+    assert (json.loads(clean), json_hits) == (record, hits)
+    stream, stream_hits = redact_jsonl(raw + '\n{"seq": 2}')
+    assert [json.loads(line) for line in stream.splitlines()] == [record, {"seq": 2}]
+    assert stream_hits == hits
+
+
 @pytest.mark.parametrize("prefix", ["\n", " ", "\n" + "A" * 30 + " "])
 def test_short_double_padding_with_glued_data_on_same_line(prefix: str):
     text = PEM_BEGIN + prefix + "+w==BBBB!\nOK"
